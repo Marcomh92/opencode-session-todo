@@ -9,9 +9,10 @@ import { Tool } from "@opencode/schema/tool"
 import { Effect, Schema, type Scope } from "effect"
 import { resolve } from "node:path"
 import { TodoRpc } from "./rpc.ts"
+import { loadConfig, type TodoConfig } from "./src/config.ts"
 import { diffTodos } from "./src/diff.ts"
 import {
-  TodoInstructions,
+  todoInstructions,
   TodoLifecycleInstructions,
   TodoNamespaceDescription,
   TodoReadAliasDescription,
@@ -60,6 +61,8 @@ const allowed = (action: string, resource: string, rules: readonly Permission.Ru
 export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function*(): Effect.fn.Return<void, unknown, Scope.Scope> {
     const store: TodoStore = yield* makeTodoStore
+    const config: TodoConfig = yield* loadConfig
+    const instructions: string = todoInstructions(config.codeMode)
     yield* ctx.session.hook(
       "context",
       (event): Effect.Effect<void> =>
@@ -83,12 +86,12 @@ export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Sco
           }
           if (
             event.system.some(
-              (part): boolean => part.type === "text" && part.text === TodoInstructions,
+              (part): boolean => part.type === "text" && part.text === instructions,
             )
           ) {
             return
           }
-          event.system.push({ type: "text", text: TodoInstructions })
+          event.system.push({ type: "text", text: instructions })
         }),
     )
     const getSession = Effect.fnUntraced(function*(
@@ -219,7 +222,9 @@ export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Sco
       })
 
     yield* ctx.tool.transform((editor): void => {
-      editor.namespace({ name: "todo", description: TodoNamespaceDescription })
+      if (config.codeMode) {
+        editor.namespace({ name: "todo", description: TodoNamespaceDescription })
+      }
       editor.add({
         name: "todowrite",
         description: `${TodoWriteInstructions}\n\n${TodoLifecycleInstructions}`,
@@ -236,22 +241,24 @@ export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Sco
         options: { codemode: false, permission: "todowrite" },
         execute: executeRead,
       })
-      editor.add({
-        name: "write",
-        description: TodoWriteAliasDescription,
-        input: WriteInput,
-        output: Snapshot,
-        options: { namespace: "todo", codemode: true, pinned: true, permission: "todowrite" },
-        execute: executeWrite,
-      })
-      editor.add({
-        name: "read",
-        description: TodoReadAliasDescription,
-        input: ReadInput,
-        output: Snapshot,
-        options: { namespace: "todo", codemode: true, pinned: true, permission: "todowrite" },
-        execute: executeRead,
-      })
+      if (config.codeMode) {
+        editor.add({
+          name: "write",
+          description: TodoWriteAliasDescription,
+          input: WriteInput,
+          output: Snapshot,
+          options: { namespace: "todo", codemode: true, pinned: true, permission: "todowrite" },
+          execute: executeWrite,
+        })
+        editor.add({
+          name: "read",
+          description: TodoReadAliasDescription,
+          input: ReadInput,
+          output: Snapshot,
+          options: { namespace: "todo", codemode: true, pinned: true, permission: "todowrite" },
+          execute: executeRead,
+        })
+      }
     })
   }).pipe(Effect.orDie)
 

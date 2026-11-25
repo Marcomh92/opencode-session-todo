@@ -146,7 +146,7 @@ export const makeTodoStore: Effect.Effect<TodoStore> = Effect.gen(
             if (expected !== undefined && !sameTodos(expected, previous.todos)) {
               return yield* new TodoError({
                 message:
-                  "The stored todo list does not match the `previous` list you sent. Use todoread or tools.todo.read(), then retry todowrite with the refreshed `previous` list.",
+                  "The stored todo list does not match the `previous` list you sent. Use todoread, then retry todowrite with the refreshed `previous` list.",
               })
             }
             if (previous.exists && sameTodos(todos, previous.todos)) {

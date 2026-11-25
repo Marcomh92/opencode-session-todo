@@ -19,6 +19,7 @@
   },
   "files": [
     "index.ts",
+    "todo.config.json",
     "tui.tsx",
     "dist",
     "rpc.ts",

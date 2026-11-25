@@ -24,9 +24,11 @@ bun run check && bun run test && bun run format:check # == `make test`, the CI g
 | `index.ts` | Server plugin: `Plugin.define({ id: "session-todo", effect: register })`. Owns the tools, the `read` RPC, the `updated` event, and the single `session.hook("context")`. |
 | `tui.tsx` | TUI plugin (`@opencode/plugin/tui`) — a separate entry point. Sidebar slot, `session.panel`, `/todos` command. |
 | `rpc.ts` | `TodoRpc` — the only contract between the two plugins. |
-| `src/*.ts` | Pure logic: `model` (Effect schemas), `todotxt` (parse/render), `store` (fs + conflicts), `diff`, `summary`, `sidebar` (projection), `instructions` (prompt strings). |
+| `todo.config.json` | Plugin config in the package root: `codeMode` toggles the `todo.write`/`todo.read` aliases, the `todo` namespace, and the Code Mode prompt block. Missing/invalid → `true`. Read by `src/config.ts`. |
+| `src/*.ts` | Pure logic: `model` (Effect schemas), `todotxt` (parse/render), `store` (fs + conflicts), `config` (plugin config), `diff`, `summary`, `sidebar` (projection), `instructions` (prompt strings). |
 | `test/*.test.ts` | One file per module, plus `plugin.test.ts` (end-to-end through an in-memory host) and `tui.test.ts` (mock TUI context). |
 
+- The suite loads this repo's `todo.config.json`, which must stay `codeMode: true` — `test/plugin.test.ts` asserts both the native tools and the Code Mode aliases/instructions. Changing the file means updating those tests together.
 - The TUI never reads `todo.txt`: it calls `rpc.read` and subscribes to `updated`, with a 2 s poll as fallback. Both paths must keep working.
 - Display formatting and projection live in `src/summary.ts` and `src/sidebar.ts` and are imported by `tui.tsx` — change them there, not in the TUI.
 - `Snapshot` (`src/model.ts`) is shared by the server, the RPC schema, and the TUI; changing it is a three-file change (`model.ts`, `rpc.ts`, `tui.tsx`).
@@ -43,10 +45,10 @@ bun run check && bun run test && bun run format:check # == `make test`, the CI g
 ## Tool & permission rules that bite
 
 - Tools are root-session only, enforced **twice**: the `context` hook deletes `todowrite`/`todoread` from `event.tools` for subagent sessions, and `requireRoot` rejects execution. Change both or the layers disagree.
-- `options.permission` is **declarative only** in OpenCode V2 — it hides a tool but enforces nothing. Real gating is `allowed()` in `index.ts`, which re-implements the matcher (last matching rule wins) against action `todowrite` and resource `.agents/sessions/<id>/todo.txt`. `todoread` and the codemode aliases `todo.read`/`todo.write` are all gated by `todowrite`.
+- `options.permission` is **declarative only** in OpenCode V2 — it hides a tool but enforces nothing. Real gating is `allowed()` in `index.ts`, which re-implements the matcher (last matching rule wins) against action `todowrite` and resource `.agents/sessions/<id>/todo.txt`. `todoread`, and the aliases `todo.read`/`todo.write` when Code Mode is enabled, are all gated by `todowrite`.
 - Deny and ask are rejected outright: V2 exposes no approval prompt for custom tools, so the tools require an explicit allow rule.
-- `todowrite`/`todoread` are `codemode: false` (the model calls them by name); `todo.write`/`todo.read` are `codemode: true, pinned: true` aliases. Any new directly-callable tool needs `codemode: false`.
-- `TodoInstructions` is pushed into `event.system` only when a todo tool is visible, deduped by exact string equality — never reword it without checking the dedupe.
+- `todowrite`/`todoread` are `codemode: false` (the model calls them by name); `todo.write`/`todo.read` are `codemode: true, pinned: true` aliases registered only while `todo.config.json` has `codeMode: true`. Any new directly-callable tool needs `codemode: false`.
+- `todoInstructions(codeMode)` is pushed into `event.system` only when a todo tool is visible, deduped by exact string equality — never reword it without checking the dedupe. The Code Mode block is appended only when `codeMode` is enabled.
 
 ## Conventions
 

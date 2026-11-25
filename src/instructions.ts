@@ -54,5 +54,13 @@ export const TodoReadAliasDescription: string =
 export const TodoNamespaceDescription: string =
   "Session TODO list tools. Prefer one execute call per update: write with the last known list; read only when the saved list is unknown or a write reports a conflict."
 
-export const TodoInstructions: string =
-  `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${TodoLifecycleInstructions}\n\n${TodoCodeModeInstructions}`
+/**
+ * Builds the instructions injected into the system prompt for root sessions.
+ *
+ * The Code Mode guidance is included only when `codeMode` is enabled, because
+ * the `tools.todo.*` aliases it references are not registered otherwise.
+ */
+export const todoInstructions = (codeMode: boolean): string =>
+  codeMode
+    ? `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${TodoLifecycleInstructions}\n\n${TodoCodeModeInstructions}`
+    : `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${TodoLifecycleInstructions}`
