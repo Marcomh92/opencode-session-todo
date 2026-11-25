@@ -1,0 +1,95 @@
+# AGENTS.md
+
+OpenCode V2 plugin that gives each session a `todo.txt` list: agent tools (`todowrite`/`todoread`), a TUI sidebar, and a `/todos` panel. Bun + TypeScript + Effect. The server plugin ships as raw `.ts`; only the TUI is bundled.
+
+## Setup & verification
+
+**Requires bun >= 1.4.2** (`engines`). `bun.lock` is `lockfileVersion: 2`; bun 1.3.x aborts with `UnknownLockfileVersion` — upgrade bun, never regenerate the lockfile to work around it.
+
+```sh
+bun ci                                                # no node_modules is committed
+bun run check && bun run test && bun run format:check # == `make test`, the CI gate
+```
+
+- `bun: command not found: tsc` from `check` means dependencies are not installed — run `bun ci`.
+- `make test` / `make publish` are POSIX-only (CI is ubuntu). On Windows run the three bun commands directly; `make` is not installed.
+- Single file: `bun test test/todo.test.ts`. Single case: `bun test -t "<name>"`.
+- `bun run build` → `dist/tui.js` matters only for the published `./tui` export and `bun pm pack`; tests and `tsc --noEmit` import `tui.tsx`/`src/*.ts` directly, so a missing `dist/` is not an error.
+- Formatting is dprint (`dprint.json`): ASI (no semicolons), double quotes, 100 columns. `format:check` fails CI and `prepublishOnly`.
+
+## Layout & wiring
+
+| Path | Role |
+| --- | --- |
+| `index.ts` | Server plugin: `Plugin.define({ id: "session-todo", effect: register })`. Owns the tools, the `read` RPC, the `updated` event, and the single `session.hook("context")`. |
+| `tui.tsx` | TUI plugin (`@opencode/plugin/tui`) — a separate entry point. Sidebar slot, `session.panel`, `/todos` command. |
+| `rpc.ts` | `TodoRpc` — the only contract between the two plugins. |
+| `src/*.ts` | Pure logic: `model` (Effect schemas), `todotxt` (parse/render), `store` (fs + conflicts), `diff`, `summary`, `sidebar` (projection), `instructions` (prompt strings). |
+| `test/*.test.ts` | One file per module, plus `plugin.test.ts` (end-to-end through an in-memory host) and `tui.test.ts` (mock TUI context). |
+
+- The TUI never reads `todo.txt`: it calls `rpc.read` and subscribes to `updated`, with a 2 s poll as fallback. Both paths must keep working.
+- Display formatting and projection live in `src/summary.ts` and `src/sidebar.ts` and are imported by `tui.tsx` — change them there, not in the TUI.
+- `Snapshot` (`src/model.ts`) is shared by the server, the RPC schema, and the TUI; changing it is a three-file change (`model.ts`, `rpc.ts`, `tui.tsx`).
+
+## Storage semantics (easy to break)
+
+- File: `<project>/.agents/sessions/<sessionID>/todo.txt`; `.agents/` is gitignored. Reading a missing file returns an empty list and creates nothing — only a write creates directories (0700).
+- Writes are temp-file + `rename`, serialized by an in-process `Semaphore(1)` (`src/store.ts`). There is no cross-process lock; do not claim concurrency safety beyond one process.
+- Conflict detection: `previous` must equal the stored list exactly, order included, or the write fails and the file is untouched.
+- List order is semantic everywhere (conflict check, diff, summary, and `render`'s content-keyed date carry-over, which matches duplicate contents LIFO). Do not sort or dedupe without updating those.
+- Malformed lines abort both read and write with `todo.txt line N: …`; blank lines and a leading BOM are tolerated; a symlinked `todo.txt` is rejected.
+- Hard limits: at most one `in_progress` todo (schema-enforced), priorities `A/B/C` only, `diff` degrades to a full replace above `MAX_CELLS` (`src/diff.ts`), sidebar default is 5 items.
+
+## Tool & permission rules that bite
+
+- Tools are root-session only, enforced **twice**: the `context` hook deletes `todowrite`/`todoread` from `event.tools` for subagent sessions, and `requireRoot` rejects execution. Change both or the layers disagree.
+- `options.permission` is **declarative only** in OpenCode V2 — it hides a tool but enforces nothing. Real gating is `allowed()` in `index.ts`, which re-implements the matcher (last matching rule wins) against action `todowrite` and resource `.agents/sessions/<id>/todo.txt`. `todoread` and the codemode aliases `todo.read`/`todo.write` are all gated by `todowrite`.
+- Deny and ask are rejected outright: V2 exposes no approval prompt for custom tools, so the tools require an explicit allow rule.
+- `todowrite`/`todoread` are `codemode: false` (the model calls them by name); `todo.write`/`todo.read` are `codemode: true, pinned: true` aliases. Any new directly-callable tool needs `codemode: false`.
+- `TodoInstructions` is pushed into `event.system` only when a todo tool is visible, deduped by exact string equality — never reword it without checking the dedupe.
+
+## Conventions
+
+- Effect-first: `Effect.gen`, `Effect.fnUntraced`, and `Schema` from `@opencode/schema` at every boundary (tool input/output, RPC, directory names). `Effect.orDie` belongs only at the plugin root.
+- TS is strict plus `noUncheckedIndexedAccess`, `exactOptionalPropertyTypes`, `verbatimModuleSyntax`; imports carry explicit `.ts`/`.tsx` extensions; JSX uses `jsxImportSource: @opentui/solid`.
+- `@opencode/*` and `effect` are pinned to exact versions (no `^`) because the plugin host API is version-coupled; `@opentui/*` and `solid-js` are peer dependencies.
+- Release commits are bare versions (`v0.3.0`); publishing is `make publish` (test → `bun pm pack --dry-run` → `npm publish`).
+
+# GitNexus — Code Intelligence
+
+GitNexus gives a structural view of the codebase: who calls what, what breaks on a change, and which files a rename must touch. It is a snapshot of the last `gitnexus analyze` — git remains ground truth for what changed on disk.
+
+**`opencode-session-todo` is this project's GitNexus repo name.** This project is indexed as `opencode-session-todo`. All gitnexus_* MCP tools are invoked directly, **never** via the shell tool.
+
+## Enabled Tools
+
+| Tool | Use for |
+| --- | --- |
+| `gitnexus_impact` | Depth-ordered blast radius + risk grade before editing a shared symbol |
+| `gitnexus_context` | Callers, callees, implements/extends for one symbol |
+| `gitnexus_rename` | Graph-aware multi-file rename — always `dry_run: true` first |
+| `gitnexus_detect_changes` | Changed symbols and impacted flows for a diff |
+| `gitnexus_list_repos` | Discovering the repo name |
+
+Not available: `gitnexus_query`, `gitnexus_cypher`, `gitnexus://` MCP resources.
+
+## Always Do
+
+- Resolve the symbol before analyzing it — `grep` for the name to get its real `file_path`. Users name the wrong class often enough that a name-only call returns a confident answer about the wrong symbol.
+- Run `gitnexus_impact({target, file_path, direction: "upstream", summaryOnly: true, repo: "opencode-session-todo"})` before editing any existing symbol — function, class, method, property, or constant — and report the risk grade to the user.
+- Warn the user before editing when impact returns HIGH or CRITICAL.
+- Run `gitnexus_detect_changes({scope: "all", repo: "opencode-session-todo"})` before committing.
+- Use `summaryOnly: true` on the first `impact` call for any symbol — a full dump on a hub symbol floods context.
+- Treat an empty impact result as unproven, not safe. Zero d=1 records also means "not in the index" — cross-check with `grep`.
+- `grep` for the old name after every rename — the graph cannot see string literals, comments, annotation values, or resource IDs.
+
+## Never Do
+
+- NEVER edit a symbol without first running `gitnexus_impact` on it.
+- NEVER rename with find-and-replace — use `gitnexus_rename`.
+- NEVER trust the graph for which files changed — `gitnexus_detect_changes` misses untracked files.
+- NEVER invoke gitnexus_* MCP tools via the shell tool.
+
+## Index Maintenance
+
+Check freshness from the project root with `gitnexus status`. It compares the indexed commit against the current one and prints `Status: up-to-date` or marks it stale. If stale, rebuild with `gitnexus analyze`. These two commands are the only shell exceptions to the no-shell rule for gitnexus MCP tools.
