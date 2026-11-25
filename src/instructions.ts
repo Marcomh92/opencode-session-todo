@@ -10,7 +10,8 @@ export const TodoReadInstructions: string = `### \`todoread\`
 
 Read this session’s saved TODO list and storage path.
 
-- You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict.`
+- You MUST call \`todoread\` after the session was compressed or compacted, before acting on or updating the list again; the saved list may no longer be in context.
+- You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict; reuse the last returned list in all other cases.`
 
 export const TodoLifecycleInstructions: string = `### TODO lifecycle
 
@@ -33,7 +34,8 @@ export const TodoCodeModeInstructions: string = `### Code Mode
 
 - You SHOULD prefer Code Mode for TODO updates.
 - When the current list is known, call \`tools.todo.write\` directly with that \`previous\` list; do not read first.
-- Read with \`tools.todo.read()\` only when the saved list is unknown or a write reports a conflict.
+- You MUST call \`tools.todo.read()\` after the session was compressed or compacted, before acting on or updating the list again.
+- Otherwise read with \`tools.todo.read()\` only when the saved list is unknown or a write reports a conflict.
 - When you need both, perform them sequentially in one execute call: await the read, pass the returned \`todos\` as \`previous\`, await the write, and return only the final snapshot.
 - You MUST NOT use \`Promise.all\` for dependent TODO operations.
 - You MUST NOT batch lifecycle transitions in one call.
