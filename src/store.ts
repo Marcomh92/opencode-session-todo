@@ -156,9 +156,15 @@ const ensureDirectory = Effect.fnUntraced(function*(
  *
  * `maxInProgress` must be a non-negative safe integer. A limit of `0` disables
  * the check. Reads never enforce the limit, so lowering it cannot strand an
- * existing list. One store-wide lock serializes every session's reads and
- * writes: replacing a file that an in-process reader still has open fails on
- * Windows. The semaphore is not reentrant, so `write` must use the internal
+ * existing list. One lock per store instance serializes that instance's reads
+ * and writes: replacing a file that an in-process reader still has open fails
+ * on Windows. Separate instances (or processes) over the same directory are
+ * not serialized, so `expected` is only checked against the list this write
+ * loaded; if a competing instance has already replaced the file, the stale
+ * list still conflicts, but true concurrent interleaving can let both writes
+ * pass and the last rename wins. A reader in another instance can also make
+ * the rename fail once `renameWithRetry` exhausts its budget, surfacing that
+ * error. The semaphore is not reentrant, so `write` must use the internal
  * `load` and never `read`.
  */
 export const makeTodoStoreWithLimit = (maxInProgress: number): Effect.Effect<TodoStore> =>

@@ -594,10 +594,12 @@ test("codemode alias todowrite enforces the same permissions and conflicts as na
 
 // NOTE: one store instance serializes its own reads and writes with an
 // in-process semaphore, so two concurrent writes through the same plugin
-// registration collapse to exactly one CAS winner. Separate store instances
-// over one directory hold independent locks: there is no cross-process lock,
-// so that gap is documented here only and pinned by no test — covering it
-// would require a second process, not a unit test.
+// registration collapse to exactly one CAS winner. Each store instance holds
+// its own semaphore and a write checks `expected` only against the list it
+// loaded, so concurrent interleaving across instances can let both writers
+// pass with the last rename winning; the sequential stale-`previous` case is
+// pinned by test/todo.test.ts. The interleaved outcome is timing-dependent,
+// so it is documented here instead of asserted.
 test("concurrent writes with the same previous list cannot both succeed", async (): Promise<void> => {
   const directory: string = await temporary()
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])

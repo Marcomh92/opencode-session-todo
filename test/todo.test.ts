@@ -640,6 +640,38 @@ test("concurrent writes and reads expose only complete snapshots", async (): Pro
   expect(await readdir(sessionPath)).toEqual(["todo.txt"])
 })
 
+// Do not assert a single winner for interleaved cross-instance writes: the
+// load-then-rename window is timing-dependent, so only the sequential case is
+// pinned here.
+test("two instances over one directory share storage: a stale previous conflicts and a fresh one succeeds", async (): Promise<void> => {
+  // Each store holds its own semaphore, so only the file on disk is shared.
+  const directory: string = await temporary()
+  const first: TodoStore = await Effect.runPromise(makeTodoStoreWithLimit(1))
+  const second: TodoStore = await Effect.runPromise(makeTodoStoreWithLimit(1))
+  const session: SessionDirectory = sessionDirectory(directory, "ses_two_instances")
+  const sessionPath: string = join(directory, ".agents", "sessions", "ses_two_instances")
+  const path: string = join(sessionPath, "todo.txt")
+  const alpha: Todos = validTodos("Alpha")
+  const beta: Todos = validTodos("Beta")
+  const written: WriteResult = await Effect.runPromise(first.write(session, alpha))
+  const seen: Snapshot = await Effect.runPromise(second.read(session))
+  expect(seen.path).toBe(path)
+  expect(seen.todos).toEqual(alpha)
+  // `written.previous` is the pre-write list, so passing it back replays the
+  // stale client state from before the first write landed.
+  const stale: TodoError | undefined = await failureOf(
+    second.write(session, beta, written.previous),
+  )
+  expect(stale?._tag).toBe("TodoError")
+  expect(stale?.message).toContain("does not match the `previous` list")
+  expect(await readFile(path, "utf8")).toBe("(A) Alpha\n")
+  expect(await readdir(sessionPath)).toEqual(["todo.txt"])
+  const retried: WriteResult = await Effect.runPromise(second.write(session, beta, alpha))
+  expect(retried.previous).toEqual(alpha)
+  expect(await readFile(path, "utf8")).toBe("(A) Beta\n")
+  expect((await Effect.runPromise(first.read(session))).todos).toEqual(beta)
+})
+
 test("read and write reject a todo.txt directory without removing it", async (): Promise<void> => {
   const directory: string = await temporary()
   const store: TodoStore = await newStore()
