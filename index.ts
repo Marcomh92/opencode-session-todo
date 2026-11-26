@@ -63,9 +63,22 @@ const allowed = (action: string, resource: string, rules: readonly Permission.Ru
     (rule): boolean => matches(action, rule.action) && matches(resource, rule.resource),
   )?.effect === "allow"
 
-export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Scope.Scope> =>
+/**
+ * Registers the todo tools, RPC, and context hook with an already resolved
+ * configuration.
+ *
+ * `register` is the packaged entry point and loads `todo.config.json` first.
+ * This entry point exists so tests and other embedders can register with an
+ * explicit configuration; the caller is responsible for supplying a valid one
+ * (`loadConfig` performs that sanitization on the packaged path).
+ * `maxInProgress` must be a non-negative safe integer, where `0` means
+ * unlimited.
+ */
+export const registerWithConfig = (
+  ctx: TodoPluginContext,
+  config: TodoConfig,
+): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function*(): Effect.fn.Return<void, unknown, Scope.Scope> {
-    const config: TodoConfig = yield* loadConfig
     const store: TodoStore = yield* makeTodoStoreWithLimit(config.maxInProgress)
     const lifecycle: string = todoLifecycleInstructions(config.maxInProgress)
     const instructions: string = todoInstructions(config.codeMode, config.maxInProgress)
@@ -129,6 +142,34 @@ export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Sco
           }),
         )
 
+    const gateTodos = Effect.fnUntraced(function*(
+      session: Session.Info,
+      agentID: Agent.ID,
+    ): Effect.fn.Return<void, Tool.Error> {
+      const agent: Agent.Info = (yield* ctx.agent
+        .get({ agentID })
+        .pipe(
+          Effect.mapError(
+            (error): Tool.Error =>
+              new Tool.Error({ message: `Cannot resolve todo permissions: ${String(error)}` }),
+          ),
+        )).data
+      const rules: readonly Permission.Rule[] = [
+        ...agent.permissions,
+        ...(session.permissions ?? []),
+      ]
+      const resource: string = `.agents/sessions/${session.id}/todo.txt`
+      // Reads and writes share the todowrite action and resource on purpose:
+      // V2's options.permission is declarative only, so the executor is the real
+      // gate and a configuration that allows writes must keep allowing reads.
+      if (!allowed("todowrite", resource, rules)) {
+        return yield* new Tool.Error({
+          message:
+            "todowrite requires an allow permission. OpenCode V2 does not expose custom-tool approval prompts; deny and ask are rejected.",
+        })
+      }
+    })
+
     const directoryFor = (session: Session.Info): Effect.Effect<SessionDirectory, TodoError> =>
       Schema.decodeUnknownEffect(SessionDirectory)({
         directory: session.location.directory,
@@ -159,25 +200,7 @@ export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Sco
         Effect.mapError(toolError),
         Effect.flatMap(requireRoot),
       )
-      const agent: Agent.Info = (yield* ctx.agent
-        .get({ agentID: context.agent })
-        .pipe(
-          Effect.mapError(
-            (error): Tool.Error =>
-              new Tool.Error({ message: `Cannot resolve todo permissions: ${String(error)}` }),
-          ),
-        )).data
-      const rules: readonly Permission.Rule[] = [
-        ...agent.permissions,
-        ...(session.permissions ?? []),
-      ]
-      const resource: string = `.agents/sessions/${session.id}/todo.txt`
-      if (!allowed("todowrite", resource, rules)) {
-        return yield* new Tool.Error({
-          message:
-            "todowrite requires an allow permission. OpenCode V2 does not expose custom-tool approval prompts; deny and ask are rejected.",
-        })
-      }
+      yield* gateTodos(session, context.agent)
       const target: SessionDirectory = yield* directoryFor(session).pipe(
         Effect.mapError(toolError),
       )
@@ -215,6 +238,7 @@ export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Sco
           Effect.mapError(toolError),
           Effect.flatMap(requireRoot),
         )
+        yield* gateTodos(session, context.agent)
         return yield* directoryFor(session).pipe(
           Effect.flatMap(store.read),
           Effect.map(
@@ -267,5 +291,18 @@ export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Sco
       }
     })
   }).pipe(Effect.orDie)
+
+/**
+ * Registers the todo plugin, loading `todo.config.json` from the package root.
+ *
+ * A missing or malformed configuration falls back to the defaults in
+ * `src/config.ts`. Use `registerWithConfig` to register with an explicit
+ * configuration.
+ */
+export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Scope.Scope> =>
+  Effect.gen(function*(): Effect.fn.Return<void, never, Scope.Scope> {
+    const config: TodoConfig = yield* loadConfig
+    yield* registerWithConfig(ctx, config)
+  })
 
 export default Plugin.define({ id: "session-todo", effect: register })

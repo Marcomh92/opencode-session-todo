@@ -79,3 +79,31 @@ test("completion-only dates survive closed transitions but not reopening", async
     expect(render(todos, previous.records, "2026-10-13")).toBe(text)
   }
 })
+
+test("duplicate contents reuse stored dates in stored order without consulting today", async (): Promise<void> => {
+  const previous: Document = await Effect.runPromise(parse(
+    "(B) 2026-11-02 Echo\n(A) 2026-11-01 Echo\n",
+  ))
+  const todos: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Echo", status: "pending", priority: "medium" },
+    { content: "Echo", status: "pending", priority: "high" },
+  ])
+  expect(render(todos, previous.records, "2026-11-09")).toBe(
+    "(B) 2026-11-02 Echo\n(A) 2026-11-01 Echo\n",
+  )
+})
+
+test("new rows without stored dates render without dates", (): void => {
+  const todos: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Alpha", status: "pending", priority: "high" },
+    { content: "Beta", status: "in_progress", priority: "medium" },
+    { content: "Gamma", status: "completed", priority: "low" },
+    { content: "Delta", status: "cancelled", priority: "high" },
+  ])
+  expect(render(todos, [], "2026-10-13")).toBe(
+    "(A) Alpha\n"
+      + "(B) Beta status:in_progress\n"
+      + "x Gamma pri:C\n"
+      + "x Delta pri:A status:cancelled\n",
+  )
+})

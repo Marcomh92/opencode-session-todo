@@ -15,7 +15,9 @@ import { Effect, Result, Schema, type Scope, type Types } from "effect"
 import { lstat, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { register, type TodoPluginContext } from "../index.ts"
+import { register, registerWithConfig, type TodoPluginContext } from "../index.ts"
+import { parseConfigText, type TodoConfig } from "../src/config.ts"
+import { todoInstructions } from "../src/instructions.ts"
 import { Snapshot, Todos } from "../src/model.ts"
 
 const directories: Set<string> = new Set()
@@ -201,6 +203,13 @@ const makeHost = (options: HostOptions): TodoHost => {
 
 type ToolOutcome = Result.Result<Tool.Result, unknown>
 
+interface FourToolOutcomes {
+  readonly nativeWrite: ToolOutcome
+  readonly aliasWrite: ToolOutcome
+  readonly nativeRead: ToolOutcome
+  readonly aliasRead: ToolOutcome
+}
+
 const decodeInput = <A>(
   schema: Tool.ValueSchema<A>,
   input: unknown,
@@ -235,6 +244,27 @@ const runPlugin = async <A>(host: TodoHost, program: Effect.Effect<A, never, nev
       }),
     ),
   )
+
+const pinnedConfig: TodoConfig = { codeMode: true, maxInProgress: 1 }
+
+const runPluginWithConfig = async <A>(
+  host: TodoHost,
+  config: TodoConfig,
+  program: Effect.Effect<A, never, never>,
+): Promise<A> =>
+  Effect.runPromise(
+    Effect.scoped(
+      Effect.gen(function*(): Effect.fn.Return<A, never, Scope.Scope> {
+        yield* registerWithConfig(host.context, config)
+        return yield* program
+      }),
+    ),
+  )
+
+const baseAllow: Permission.Rule = rule("*", "*", "allow")
+
+const gateMessage: string =
+  "todowrite requires an allow permission. OpenCode V2 does not expose custom-tool approval prompts; deny and ask are rejected."
 
 const requireTool = (host: TodoHost, name: string): Tool.Info => {
   const tool: Tool.Info | undefined = host.tools.get(name)
@@ -353,7 +383,7 @@ test("register installs native todo tools plus codemode aliases under the todo n
     sessions: new Map<string, Session.Info>(),
     agents: new Map<string, Agent.Info>(),
   })
-  await runPlugin(host, Effect.void)
+  await runPluginWithConfig(host, pinnedConfig, Effect.void)
   expect([...host.tools.keys()]).toEqual([
     "todowrite",
     "todoread",
@@ -402,8 +432,9 @@ test("todowrite persists exact bytes and todoread returns the same list and path
     { content: "Read docs", status: "pending", priority: "medium" },
   ])
   const context: Tool.Context = toolContext(session.id, agent.id)
-  const outcome = await runPlugin(
+  const outcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<
       { readonly write: ToolOutcome; readonly read: ToolOutcome },
       never
@@ -455,8 +486,9 @@ test("codemode aliases read and write the same structured snapshot as native too
   ])
   const path: string = join(directory, ".agents", "sessions", "ses_tools", "todo.txt")
   const context: Tool.Context = toolContext(session.id, agent.id)
-  const outcome = await runPlugin(
+  const outcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<
       {
         readonly write: ToolOutcome
@@ -492,18 +524,21 @@ test("codemode aliases read and write the same structured snapshot as native too
 })
 
 test("codemode alias todowrite enforces the same permissions and conflicts as native todowrite", async (): Promise<void> => {
+  // Matcher-level coverage: these arrays omit the stock base allow-all rule,
+  // so the "synthetic" case asserts matcher behaviour, not stock-host behaviour.
   const cases: ReadonlyArray<readonly [string, readonly Permission.Rule[]]> = [
     ["deny", [rule("todowrite", "*", "deny")]],
     ["ask", [rule("todowrite", "*", "ask")]],
-    ["no matching allow", [rule("todoread", "*", "allow")]],
+    ["synthetic: no base rule, no matching allow", [rule("todoread", "*", "allow")]],
   ]
   for (const [label, permissions] of cases) {
     const directory: string = await temporary()
     const session: Session.Info = sessionInfo(directory, permissions)
     const agent: Agent.Info = agentInfo(permissions)
     const host: TodoHost = sessionHost(directory, session, agent)
-    const outcome: ToolOutcome = await runPlugin(
+    const outcome: ToolOutcome = await runPluginWithConfig(
       host,
+      pinnedConfig,
       Effect.gen(function*(): Effect.fn.Return<ToolOutcome, never> {
         return yield* callTool(
           host,
@@ -524,8 +559,9 @@ test("codemode alias todowrite enforces the same permissions and conflicts as na
   const host: TodoHost = sessionHost(directory, session, agent)
   const path: string = join(directory, ".agents", "sessions", "ses_tools", "todo.txt")
   const context: Tool.Context = toolContext(session.id, agent.id)
-  await runPlugin(
+  await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<void> {
       expectSuccess(
         yield* callTool(
@@ -537,8 +573,9 @@ test("codemode alias todowrite enforces the same permissions and conflicts as na
       )
     }),
   )
-  const stale: ToolOutcome = await runPlugin(
+  const stale: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<ToolOutcome, never> {
       return yield* callTool(
         host,
@@ -555,13 +592,20 @@ test("codemode alias todowrite enforces the same permissions and conflicts as na
   expect(host.events).toHaveLength(1)
 })
 
+// NOTE: one store instance serializes its own reads and writes with an
+// in-process semaphore, so two concurrent writes through the same plugin
+// registration collapse to exactly one CAS winner. Separate store instances
+// over one directory hold independent locks: there is no cross-process lock,
+// so that gap is documented here only and pinned by no test — covering it
+// would require a second process, not a unit test.
 test("concurrent writes with the same previous list cannot both succeed", async (): Promise<void> => {
   const directory: string = await temporary()
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
   const host: TodoHost = sessionHost(directory, session, agent)
-  await runPlugin(
+  await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<void> {
       const outcomes: ToolOutcome[] = yield* Effect.all(
         ["First", "Second"].map((content): Effect.Effect<ToolOutcome> =>
@@ -593,15 +637,17 @@ test("todowrite reports a before/after diff over the stored list", async (): Pro
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
   const host: TodoHost = sessionHost(directory, session, agent)
-  const first: ToolOutcome = await runPlugin(
+  const first: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, [], [
       { content: "Alpha", status: "pending", priority: "high" },
       { content: "Beta", status: "pending", priority: "medium" },
     ]),
   )
-  const second: ToolOutcome = await runPlugin(
+  const second: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(
       host,
       session,
@@ -616,8 +662,9 @@ test("todowrite reports a before/after diff over the stored list", async (): Pro
       ],
     ),
   )
-  const third: ToolOutcome = await runPlugin(
+  const third: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(
       host,
       session,
@@ -657,8 +704,9 @@ test("updated notifications show only the new versions of changed and added task
     { content: "Beta", status: "pending", priority: "low" },
     { content: "Gamma", status: "pending", priority: "medium" },
   ])
-  await runPlugin(
+  await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<void> {
       expectSuccess(yield* writeOutcome(host, session, agent, [], initial))
       expectSuccess(yield* writeOutcome(host, session, agent, initial, changed))
@@ -690,16 +738,19 @@ test("todowrite content appends the full saved snapshot for changed and unchange
     { content: "Beta", status: "pending", priority: "medium" },
   ])
   const snapshot: string = JSON.stringify({ path, todos: changed })
-  const first: ToolOutcome = await runPlugin(
+  const first: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, [], initial),
   )
-  const second: ToolOutcome = await runPlugin(
+  const second: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, initial, changed),
   )
-  const unchanged: ToolOutcome = await runPlugin(
+  const unchanged: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, changed, changed),
   )
   expectSuccess(first)
@@ -714,15 +765,17 @@ test("todowrite fails on an unexpected stored list and instructs a fresh read", 
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
   const host: TodoHost = sessionHost(directory, session, agent)
-  const first: ToolOutcome = await runPlugin(
+  const first: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, [], [
       { content: "Alpha", status: "pending", priority: "high" },
     ]),
   )
   expectSuccess(first)
-  const stale: ToolOutcome = await runPlugin(
+  const stale: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, [], [
       { content: "Beta", status: "pending", priority: "medium" },
     ]),
@@ -733,8 +786,9 @@ test("todowrite fails on an unexpected stored list and instructs a fresh read", 
   const path: string = join(directory, ".agents", "sessions", "ses_tools", "todo.txt")
   expect(await readFile(path, "utf8")).toBe("(A) Alpha\n")
   expect(host.events).toHaveLength(1)
-  const recovered: ToolOutcome = await runPlugin(
+  const recovered: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(
       host,
       session,
@@ -749,18 +803,21 @@ test("todowrite fails on an unexpected stored list and instructs a fresh read", 
 })
 
 test("deny, ask, and unmatched rules reject todowrite without creating .agents", async (): Promise<void> => {
+  // Matcher-level coverage: these arrays omit the stock base allow-all rule,
+  // so the "synthetic" case asserts matcher behaviour, not stock-host behaviour.
   const cases: ReadonlyArray<readonly [string, readonly Permission.Rule[]]> = [
     ["deny", [rule("todowrite", "*", "deny")]],
     ["ask", [rule("todowrite", "*", "ask")]],
-    ["no matching allow", [rule("todoread", "*", "allow")]],
+    ["synthetic: no base rule, no matching allow", [rule("todoread", "*", "allow")]],
   ]
   for (const [label, permissions] of cases) {
     const directory: string = await temporary()
     const session: Session.Info = sessionInfo(directory, permissions)
     const agent: Agent.Info = agentInfo(permissions)
     const host: TodoHost = sessionHost(directory, session, agent)
-    const outcome: ToolOutcome = await runPlugin(
+    const outcome: ToolOutcome = await runPluginWithConfig(
       host,
+      pinnedConfig,
       writeOutcome(host, session, agent, [], [
         { content: "Blocked", status: "pending", priority: "high" },
       ]),
@@ -777,8 +834,9 @@ test("a session deny overrides an earlier agent allow", async (): Promise<void> 
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "deny")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
   const host: TodoHost = sessionHost(directory, session, agent)
-  const outcome: ToolOutcome = await runPlugin(
+  const outcome: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, [], [
       { content: "Blocked", status: "pending", priority: "high" },
     ]),
@@ -797,8 +855,9 @@ test("a resource-specific deny after a generic allow denies with native separato
     rule("todowrite", ".agents\\sessions\\*", "deny"),
   ])
   const host: TodoHost = sessionHost(directory, session, agent)
-  const outcome: ToolOutcome = await runPlugin(
+  const outcome: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, [], [
       { content: "Blocked", status: "pending", priority: "high" },
     ]),
@@ -814,8 +873,9 @@ test("a session allow overrides an earlier agent deny", async (): Promise<void> 
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "deny")])
   const host: TodoHost = sessionHost(directory, session, agent)
-  const outcome: ToolOutcome = await runPlugin(
+  const outcome: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, [], [
       { content: "Override", status: "pending", priority: "high" },
     ]),
@@ -843,8 +903,9 @@ test("an unknown session rejects todowrite without writing", async (): Promise<v
     agents: new Map([[agent.id, agent]]),
   })
   const sessionID: Session.ID = Schema.decodeUnknownSync(Session.ID)("ses_missing")
-  const outcome: ToolOutcome = await runPlugin(
+  const outcome: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<ToolOutcome, never> {
       return yield* callTool(
         host,
@@ -865,8 +926,9 @@ test("a session bound to another location rejects todowrite without writing", as
   const session: Session.Info = sessionInfo(elsewhere, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
   const host: TodoHost = sessionHost(directory, session, agent)
-  const outcome: ToolOutcome = await runPlugin(
+  const outcome: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, [], [
       { content: "Blocked", status: "pending", priority: "high" },
     ]),
@@ -896,8 +958,9 @@ test("invalid todo input fails decoding before execute and creates no file", asy
     const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
     const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
     const host: TodoHost = sessionHost(directory, session, agent)
-    const outcome: ToolOutcome = await runPlugin(
+    const outcome: ToolOutcome = await runPluginWithConfig(
       host,
+      pinnedConfig,
       Effect.gen(function*(): Effect.fn.Return<ToolOutcome, never> {
         return yield* callTool(host, "todowrite", input, toolContext(session.id, agent.id))
       }),
@@ -913,8 +976,9 @@ test("todowrite with two in_progress fails with a limit error and creates no fil
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
   const host: TodoHost = sessionHost(directory, session, agent)
-  const outcome: ToolOutcome = await runPlugin(
+  const outcome: ToolOutcome = await runPluginWithConfig(
     host,
+    pinnedConfig,
     writeOutcome(host, session, agent, [], [
       { content: "First", status: "in_progress", priority: "high" },
       { content: "Second", status: "in_progress", priority: "low" },
@@ -938,8 +1002,9 @@ test.skipIf(process.platform !== "win32")(
       rule("todowrite", ".AGENTS/SESSIONS/*", "deny"),
     ])
     const host: TodoHost = sessionHost(directory, session, agent)
-    const outcome: ToolOutcome = await runPlugin(
+    const outcome: ToolOutcome = await runPluginWithConfig(
       host,
+      pinnedConfig,
       writeOutcome(host, session, agent, [], [
         { content: "Blocked", status: "pending", priority: "high" },
       ]),
@@ -957,7 +1022,7 @@ test("both todo tool descriptions carry the RFC 2119 lifecycle rules", async ():
     sessions: new Map<string, Session.Info>(),
     agents: new Map<string, Agent.Info>(),
   })
-  await runPlugin(host, Effect.void)
+  await runPluginWithConfig(host, pinnedConfig, Effect.void)
   const descriptions: ReadonlyArray<readonly [string, string]> = [
     ["todowrite", requireTool(host, "todowrite").description],
     ["todoread", requireTool(host, "todoread").description],
@@ -978,7 +1043,7 @@ test("todo prompts require multiple work items before starting a list", async ()
     agents: new Map<string, Agent.Info>(),
   })
   const event: SessionContext = sessionContext([], bothTodoTools())
-  await runPlugin(host, host.dispatchContext(event))
+  await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
   for (
     const text of [
       requireTool(host, "todowrite").description,
@@ -1009,7 +1074,7 @@ test("todo prompts reuse saved lists and reserve reads for unknown state or conf
     agents: new Map<string, Agent.Info>(),
   })
   const event: SessionContext = sessionContext([], bothTodoTools())
-  await runPlugin(host, host.dispatchContext(event))
+  await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
   const writeRules: string = `### \`todowrite\`
 
 Replace this session’s TODO list.
@@ -1046,7 +1111,7 @@ test("injected todo instructions carry compact Code Mode guidance with a sequent
     agents: new Map<string, Agent.Info>(),
   })
   const event: SessionContext = sessionContext([], bothTodoTools())
-  await runPlugin(host, host.dispatchContext(event))
+  await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
   expect(event.system).toHaveLength(1)
   const injected: string = event.system[0]?.text ?? ""
   const rules: ReadonlyArray<string> = [
@@ -1088,7 +1153,7 @@ test("child sessions see neither todo tools nor todo instructions", async (): Pr
     ...bothTodoTools(),
     unrelated,
   })
-  await runPlugin(host, host.dispatchContext(event))
+  await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
   expect(event.tools).toEqual({ unrelated })
   expect(event.system).toEqual([base])
   expect(host.tools.size).toBe(4)
@@ -1105,8 +1170,9 @@ test("child sessions hide either todo tool even when the other is already absent
     sessions: new Map([[child.id, child]]),
     agents: new Map<string, Agent.Info>(),
   })
-  await runPlugin(
+  await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<void> {
       for (const name of ["todowrite", "todoread"]) {
         const event: SessionContext = sessionContext([], { [name]: toolEntry(name) })
@@ -1130,8 +1196,9 @@ test("child sessions reject native and codemode alias todo tools without changin
   await mkdir(join(directory, ".agents", "sessions", "ses_child"), { recursive: true })
   await writeFile(path, "(A) Kept\n", "utf8")
   const context: Tool.Context = toolContext(child.id, agent.id)
-  const outcomes = await runPlugin(
+  const outcomes = await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<
       {
         readonly nativeWrite: ToolOutcome
@@ -1168,6 +1235,51 @@ test("child sessions reject native and codemode alias todo tools without changin
   expect(host.events).toHaveLength(0)
 })
 
+test("child sessions denied by permissions still get the root-session error", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const child: Session.Info = {
+    ...sessionInfo(directory, [baseAllow, rule("todowrite", "*", "deny")], "ses_child"),
+    parentID: Session.ID.make("ses_parent"),
+  }
+  const agent: Agent.Info = agentInfo([baseAllow, rule("todowrite", "*", "deny")])
+  const host: TodoHost = sessionHost(directory, child, agent)
+  const path: string = join(directory, ".agents", "sessions", "ses_child", "todo.txt")
+  await mkdir(join(directory, ".agents", "sessions", "ses_child"), { recursive: true })
+  await writeFile(path, "(A) Kept\n", "utf8")
+  const context: Tool.Context = toolContext(child.id, agent.id)
+  const outcomes: FourToolOutcomes = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    Effect.gen(function*(): Effect.fn.Return<FourToolOutcomes, never> {
+      const blocked: Todos = Schema.decodeUnknownSync(Todos)([
+        { content: "Blocked", status: "pending", priority: "high" },
+      ])
+      const nativeWrite: ToolOutcome = yield* callTool(
+        host,
+        "todowrite",
+        { previous: [], todos: blocked },
+        context,
+      )
+      const nativeRead: ToolOutcome = yield* callTool(host, "todoread", {}, context)
+      const aliasWrite: ToolOutcome = yield* callTool(
+        host,
+        "todo_write",
+        { previous: [], todos: blocked },
+        context,
+      )
+      const aliasRead: ToolOutcome = yield* callTool(host, "todo_read", {}, context)
+      return { nativeWrite, nativeRead, aliasWrite, aliasRead }
+    }),
+  )
+  for (const [label, outcome] of Object.entries(outcomes)) {
+    const message: string = expectToolError(outcome).message
+    expect(message, label).toContain("root sessions")
+    expect(message, label).not.toContain("requires an allow permission")
+  }
+  expect(await readFile(path, "utf8")).toBe("(A) Kept\n")
+  expect(host.events).toHaveLength(0)
+})
+
 test("an unresolved session hides todo tools without failing the model request", async (): Promise<void> => {
   const directory: string = await temporary()
   const host: TodoHost = makeHost({
@@ -1176,7 +1288,7 @@ test("an unresolved session hides todo tools without failing the model request",
     agents: new Map<string, Agent.Info>(),
   })
   const event: SessionContext = sessionContext([], bothTodoTools())
-  await runPlugin(host, host.dispatchContext(event))
+  await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
   expect(event.tools).toEqual({})
   expect(event.system).toEqual([])
 })
@@ -1191,7 +1303,7 @@ test("context hook appends one instruction after existing system text when both 
   const base: SystemPart = { type: "text", text: "existing system prompt" }
   const system: Array<SystemPart> = [base]
   const event: SessionContext = sessionContext(system, bothTodoTools())
-  await runPlugin(host, host.dispatchContext(event))
+  await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
   expect(event.system).toHaveLength(2)
   expect(event.system[0]).toBe(base)
   expect(base.text).toBe("existing system prompt")
@@ -1217,7 +1329,7 @@ test("context hook skips injection when todowrite or todoread is missing", async
     })
     const base: SystemPart = { type: "text", text: "existing system prompt" }
     const event: SessionContext = sessionContext([base], tools)
-    await runPlugin(host, host.dispatchContext(event))
+    await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
     expect(event.system, label).toHaveLength(1)
     expect(event.system[0], label).toBe(base)
   }
@@ -1236,7 +1348,7 @@ test("context hook injects without replacing system messages options tools or co
   const options: SessionContext["options"] = {}
   const tools: SessionContext["tools"] = bothTodoTools()
   const event: SessionContext = sessionContext(system, tools, messages, options)
-  await runPlugin(host, host.dispatchContext(event))
+  await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
   expect(event.system).toBe(system)
   expect(event.messages).toBe(messages)
   expect(event.options).toBe(options)
@@ -1261,8 +1373,9 @@ test("repeated dispatch of the same event does not duplicate the instruction", a
     [{ type: "text", text: "existing system prompt" }],
     bothTodoTools(),
   )
-  await runPlugin(
+  await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<void, never> {
       yield* host.dispatchContext(event)
       yield* host.dispatchContext(event)
@@ -1287,8 +1400,9 @@ test("a distinct new-turn event receives the instruction", async (): Promise<voi
     [{ type: "text", text: "second turn" }],
     bothTodoTools(),
   )
-  await runPlugin(
+  await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<void, never> {
       yield* host.dispatchContext(first)
       yield* host.dispatchContext(second)
@@ -1311,8 +1425,9 @@ test("context hook registration is scoped and re-registration leaves one active 
     [{ type: "text", text: "first scope" }],
     bothTodoTools(),
   )
-  const firstCount: number = await runPlugin(
+  const firstCount: number = await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<number, never> {
       yield* host.dispatchContext(first)
       return host.activeContextHooks()
@@ -1331,8 +1446,9 @@ test("context hook registration is scoped and re-registration leaves one active 
     [{ type: "text", text: "second scope" }],
     bothTodoTools(),
   )
-  const secondCount: number = await runPlugin(
+  const secondCount: number = await runPluginWithConfig(
     host,
+    pinnedConfig,
     Effect.gen(function*(): Effect.fn.Return<number, never> {
       yield* host.dispatchContext(second)
       yield* host.dispatchContext(second)
@@ -1343,4 +1459,352 @@ test("context hook registration is scoped and re-registration leaves one active 
   expect(host.activeContextHooks()).toBe(0)
   expect(second.system).toHaveLength(2)
   expect(occurrences(second.system, rulePreserveTasks)).toBe(1)
+})
+
+test("matrix: codeMode and maxInProgress select tools, aliases, instructions, and limits", async (): Promise<void> => {
+  const cases: ReadonlyArray<{ readonly label: string; readonly config: TodoConfig }> = [
+    { label: "strict", config: { codeMode: true, maxInProgress: 1 } },
+    { label: "relaxed", config: { codeMode: false, maxInProgress: 0 } },
+    { label: "no codemode with limit", config: { codeMode: false, maxInProgress: 1 } },
+  ]
+  for (const { label, config } of cases) {
+    const directory: string = await temporary()
+    const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
+    const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
+    const host: TodoHost = makeHost({
+      directory,
+      sessions: new Map([
+        [session.id, session],
+        ["ses_hook", sessionInfo(directory, [], "ses_hook")],
+      ]),
+      agents: new Map([[agent.id, agent]]),
+    })
+    await runPluginWithConfig(host, config, Effect.void)
+    expect(host.tools.size, label).toBe(config.codeMode ? 4 : 2)
+    expect(host.tools.has("todo_write"), label).toBe(config.codeMode)
+    expect(host.tools.has("todo_read"), label).toBe(config.codeMode)
+    expect(host.namespaces, label).toHaveLength(config.codeMode ? 1 : 0)
+    const event: SessionContext = sessionContext([], bothTodoTools())
+    await runPluginWithConfig(host, config, host.dispatchContext(event))
+    expect(event.system, label).toHaveLength(1)
+    const injected: string = event.system[0]?.text ?? ""
+    if (config.codeMode) {
+      expect(injected, label).toContain("tools.todo.write")
+    } else {
+      expect(injected, label).not.toContain("tools.todo.write")
+    }
+    if (config.maxInProgress === 1) {
+      expect(injected, label).toContain("at most one task in_progress")
+    } else {
+      expect(injected, label).toContain("there is no limit")
+    }
+    const overLimit: ToolOutcome = await runPluginWithConfig(
+      host,
+      config,
+      writeOutcome(host, session, agent, [], [
+        { content: "First", status: "in_progress", priority: "high" },
+        { content: "Second", status: "in_progress", priority: "low" },
+      ]),
+    )
+    if (config.maxInProgress === 1) {
+      expect(expectToolError(overLimit).message, label).toBe(
+        "At most 1 todo may be in_progress (got 2).",
+      )
+      expect(
+        await pathExists(join(directory, ".agents", "sessions", session.id, "todo.txt")),
+        label,
+      )
+        .toBe(false)
+    } else {
+      expectSuccess(overLimit)
+    }
+  }
+})
+
+test("register loads the live todo.config.json and matches its parsed values", async (): Promise<void> => {
+  // A missing file is a documented valid state: loadConfig falls back to the
+  // defaults below (src/config.ts). Only a present-but-invalid file fails.
+  const configUrl: URL = new URL("../todo.config.json", import.meta.url)
+  const raw: string | undefined = await readFile(configUrl, "utf8").catch(
+    (error: unknown): string | undefined => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined
+      throw error
+    },
+  )
+  let live: TodoConfig = { codeMode: true, maxInProgress: 1 }
+  if (raw !== undefined) {
+    const parsed = parseConfigText(raw)
+    if (parsed._tag !== "parsed") {
+      throw new Error(`Live todo.config.json is invalid: ${String(parsed.error)}`)
+    }
+    live = parsed.config
+  }
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
+  const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
+  const host: TodoHost = makeHost({
+    directory,
+    sessions: new Map([
+      [session.id, session],
+      ["ses_hook", sessionInfo(directory, [], "ses_hook")],
+    ]),
+    agents: new Map([[agent.id, agent]]),
+  })
+  await runPlugin(host, Effect.void)
+  expect(host.tools.size).toBe(live.codeMode ? 4 : 2)
+  expect(host.tools.has("todo_write")).toBe(live.codeMode)
+  expect(host.tools.has("todo_read")).toBe(live.codeMode)
+  expect(host.namespaces).toHaveLength(live.codeMode ? 1 : 0)
+  const event: SessionContext = sessionContext([], bothTodoTools())
+  await runPlugin(host, host.dispatchContext(event))
+  expect(event.system).toHaveLength(1)
+  expect(event.system[0]?.text).toBe(todoInstructions(live.codeMode, live.maxInProgress))
+  const active: number = live.maxInProgress === 0 ? 2 : live.maxInProgress + 1
+  const todos: unknown = Array.from(
+    { length: active },
+    (_, index: number): unknown => ({
+      content: `Task ${index}`,
+      status: "in_progress",
+      priority: "high",
+    }),
+  )
+  const outcome: ToolOutcome = await runPlugin(host, writeOutcome(host, session, agent, [], todos))
+  if (live.maxInProgress === 0) {
+    expectSuccess(outcome)
+  } else {
+    expect(expectToolError(outcome).message).toContain(`in_progress (got ${active})`)
+  }
+})
+
+test("base-default permissions allow native and alias reads and writes", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [baseAllow])
+  const agent: Agent.Info = agentInfo([baseAllow])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const first: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Native", status: "pending", priority: "high" },
+  ])
+  const second: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Native", status: "in_progress", priority: "high" },
+    { content: "Alias", status: "pending", priority: "medium" },
+  ])
+  const context: Tool.Context = toolContext(session.id, agent.id)
+  const outcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    Effect.gen(function*(): Effect.fn.Return<
+      {
+        readonly nativeWrite: ToolOutcome
+        readonly aliasWrite: ToolOutcome
+        readonly nativeRead: ToolOutcome
+        readonly aliasRead: ToolOutcome
+      },
+      never
+    > {
+      const nativeWrite: ToolOutcome = yield* callTool(
+        host,
+        "todowrite",
+        { previous: [], todos: first },
+        context,
+      )
+      const aliasWrite: ToolOutcome = yield* callTool(
+        host,
+        "todo_write",
+        { previous: first, todos: second },
+        context,
+      )
+      const nativeRead: ToolOutcome = yield* callTool(host, "todoread", {}, context)
+      const aliasRead: ToolOutcome = yield* callTool(host, "todo_read", {}, context)
+      return { nativeWrite, aliasWrite, nativeRead, aliasRead }
+    }),
+  )
+  expect(Schema.decodeUnknownSync(Snapshot)(expectSuccess(outcome.nativeWrite).output).todos)
+    .toEqual(first)
+  expect(Schema.decodeUnknownSync(Snapshot)(expectSuccess(outcome.aliasWrite).output).todos)
+    .toEqual(second)
+  expect(snapshotOf(expectSuccess(outcome.nativeRead)).todos).toEqual(second)
+  expect(snapshotOf(expectSuccess(outcome.aliasRead)).todos).toEqual(second)
+  expect(host.events).toHaveLength(2)
+})
+
+test("an explicit deny after the base allow rejects native and alias reads and writes", async (): Promise<void> => {
+  const agentRules: readonly Permission.Rule[] = [baseAllow, rule("todowrite", "*", "deny")]
+  const attemptAll = (
+    host: TodoHost,
+    session: Session.Info,
+    agent: Agent.Info,
+  ): Effect.Effect<FourToolOutcomes, never> =>
+    Effect.gen(function*(): Effect.fn.Return<FourToolOutcomes, never> {
+      const context: Tool.Context = toolContext(session.id, agent.id)
+      const blocked: Todos = Schema.decodeUnknownSync(Todos)([
+        { content: "Blocked", status: "pending", priority: "high" },
+      ])
+      const nativeWrite: ToolOutcome = yield* callTool(
+        host,
+        "todowrite",
+        { previous: [], todos: blocked },
+        context,
+      )
+      const aliasWrite: ToolOutcome = yield* callTool(
+        host,
+        "todo_write",
+        { previous: [], todos: blocked },
+        context,
+      )
+      const nativeRead: ToolOutcome = yield* callTool(host, "todoread", {}, context)
+      const aliasRead: ToolOutcome = yield* callTool(host, "todo_read", {}, context)
+      return { nativeWrite, aliasWrite, nativeRead, aliasRead }
+    })
+  const fresh: string = await temporary()
+  const freshSession: Session.Info = sessionInfo(fresh, [])
+  const freshAgent: Agent.Info = agentInfo(agentRules)
+  const freshHost: TodoHost = sessionHost(fresh, freshSession, freshAgent)
+  const freshOutcomes = await runPluginWithConfig(
+    freshHost,
+    pinnedConfig,
+    attemptAll(freshHost, freshSession, freshAgent),
+  )
+  for (const [label, outcome] of Object.entries(freshOutcomes)) {
+    expect(expectToolError(outcome).message, `fresh ${label}`).toBe(gateMessage)
+  }
+  expect(await pathExists(join(fresh, ".agents"))).toBe(false)
+  expect(freshHost.events).toHaveLength(0)
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [])
+  const agent: Agent.Info = agentInfo(agentRules)
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const path: string = join(directory, ".agents", "sessions", session.id, "todo.txt")
+  await mkdir(join(directory, ".agents", "sessions", session.id), { recursive: true })
+  await writeFile(path, "(A) Kept\n", "utf8")
+  const outcomes = await runPluginWithConfig(host, pinnedConfig, attemptAll(host, session, agent))
+  for (const [label, outcome] of Object.entries(outcomes)) {
+    expect(expectToolError(outcome).message, `seeded ${label}`).toBe(gateMessage)
+  }
+  expect(await readFile(path, "utf8")).toBe("(A) Kept\n")
+  expect(host.events).toHaveLength(0)
+})
+
+test("synthetic edge case: empty permissions reject reads and writes (a stock host always carries the base allow)", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [])
+  const agent: Agent.Info = agentInfo([])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const context: Tool.Context = toolContext(session.id, agent.id)
+  const write: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    callTool(
+      host,
+      "todowrite",
+      {
+        previous: [],
+        todos: [{ content: "Blocked", status: "pending", priority: "high" }],
+      },
+      context,
+    ),
+  )
+  expect(expectToolError(write).message).toBe(gateMessage)
+  const read: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    callTool(host, "todoread", {}, context),
+  )
+  expect(expectToolError(read).message).toBe(gateMessage)
+  expect(await pathExists(join(directory, ".agents"))).toBe(false)
+  expect(host.events).toHaveLength(0)
+})
+
+// Matcher-level: omits the stock base allow-all rule to isolate which action
+// the read gate consults. A todoread-only allow must not unlock either read path.
+test("reads are gated by the todowrite action, not a todoread action", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const permissions: readonly Permission.Rule[] = [rule("todoread", "*", "allow")]
+  const session: Session.Info = sessionInfo(directory, permissions)
+  const agent: Agent.Info = agentInfo(permissions)
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const context: Tool.Context = toolContext(session.id, agent.id)
+  const nativeRead: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    callTool(host, "todoread", {}, context),
+  )
+  expect(expectToolError(nativeRead).message).toBe(gateMessage)
+  const aliasRead: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    callTool(host, "todo_read", {}, context),
+  )
+  expect(expectToolError(aliasRead).message).toBe(gateMessage)
+  expect(await pathExists(join(directory, ".agents"))).toBe(false)
+  expect(host.events).toHaveLength(0)
+})
+
+test("duplicate-content date carry-over keeps the oldest date first", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
+  const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const sessionPath: string = join(directory, ".agents", "sessions", session.id)
+  const path: string = join(sessionPath, "todo.txt")
+  await mkdir(sessionPath, { recursive: true })
+  await writeFile(
+    path,
+    "(A) 2026-11-01 Red\n"
+      + "(B) 2026-11-02 Blue\n"
+      + "x 2026-11-04 2026-11-03 Red pri:C\n"
+      + "(B) 2026-11-05 Red\n",
+    "utf8",
+  )
+  const context: Tool.Context = toolContext(session.id, agent.id)
+  const read: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    callTool(host, "todoread", {}, context),
+  )
+  const previous: Todos = snapshotOf(expectSuccess(read)).todos
+  expect(previous).toHaveLength(4)
+  const next: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Red", status: "pending", priority: "high" },
+    { content: "Red", status: "pending", priority: "medium" },
+    { content: "Red", status: "pending", priority: "low" },
+    { content: "Blue", status: "pending", priority: "medium" },
+  ])
+  const outcome: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    writeOutcome(host, session, agent, previous, next),
+  )
+  const written: Tool.Result = expectSuccess(outcome)
+  expect(Schema.decodeUnknownSync(Snapshot)(written.output).todos).toEqual(next)
+  const stored: string = await readFile(path, "utf8")
+  expect(stored).toStartWith("(A) 2026-11-01 Red\n")
+  expect(stored).toContain("2026-11-03 Red")
+  expect(stored).toContain("2026-11-05 Red")
+  expect(stored).toContain("2026-11-02 Blue")
+})
+
+test("an over-limit identical rewrite returns unchanged without failing the limit check", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
+  const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const sessionPath: string = join(directory, ".agents", "sessions", session.id)
+  const path: string = join(sessionPath, "todo.txt")
+  await mkdir(sessionPath, { recursive: true })
+  await writeFile(path, "(A) First status:in_progress\n(C) Second status:in_progress\n", "utf8")
+  const overLimit: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "First", status: "in_progress", priority: "high" },
+    { content: "Second", status: "in_progress", priority: "low" },
+  ])
+  const outcome: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    writeOutcome(host, session, agent, overLimit, overLimit),
+  )
+  const result: Tool.Result = expectSuccess(outcome)
+  expect(result.content).toStartWith("Todo list unchanged.")
+  expect(Schema.decodeUnknownSync(Snapshot)(result.output).todos).toEqual(overLimit)
+  expect(await readFile(path, "utf8")).toBe(
+    "(A) First status:in_progress\n(C) Second status:in_progress\n",
+  )
 })
