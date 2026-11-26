@@ -13,6 +13,8 @@ Read this session’s saved TODO list and storage path.
 - You MUST call \`todoread\` after the session was compressed or compacted, before acting on or updating the list again; the saved list may no longer be in context.
 - You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict; reuse the last returned list in all other cases.`
 
+const AtMostOneInProgress: string = "You MUST keep at most one task in_progress."
+
 export const TodoLifecycleInstructions: string = `### TODO lifecycle
 
 - You MUST create a TODO list when you have more than one work item to track.
@@ -23,7 +25,7 @@ The following rules apply only when a TODO list is needed or already tracks unfi
 
 - You MUST keep this session's TODO list synchronized with the requested work and its actual progress.
 - You MUST preserve existing tasks, order, statuses, and priorities unless actual progress or the user's instructions require a change.
-- You MUST mark a task in_progress before starting it. You MUST keep at most one task in_progress.
+- You MUST mark a task in_progress before starting it. ${AtMostOneInProgress}
 - You MUST mark a task completed immediately after finishing its work and required verification.
 - You MUST NOT mark blocked, failed, skipped, unfinished, or unverified work completed. Unstarted or deferred work MUST remain pending; cancelled work MUST be represented as cancelled.
 - You MUST update the list after each meaningful status transition. You MUST NOT batch status updates until the end of the conversation or leave finished work in_progress.
@@ -57,12 +59,32 @@ export const TodoNamespaceDescription: string =
   "Session TODO list tools. Prefer one execute call per update: write with the last known list; read only when the saved list is unknown or a write reports a conflict."
 
 /**
+ * Builds the lifecycle block for a configured number of concurrent
+ * `in_progress` todos.
+ *
+ * A limit of `0` means unlimited. The limit-1 output is byte-identical to
+ * {@link TodoLifecycleInstructions}, so existing prompts and the exact-string
+ * dedupe stay stable.
+ */
+export const todoLifecycleInstructions = (maxInProgress: number): string => {
+  if (maxInProgress === 1) return TodoLifecycleInstructions
+  const rule: string = maxInProgress === 0
+    ? "You MAY keep multiple tasks in_progress; there is no limit."
+    : `You MUST keep at most ${maxInProgress} tasks in_progress.`
+  return TodoLifecycleInstructions.replace(AtMostOneInProgress, rule)
+}
+
+/**
  * Builds the instructions injected into the system prompt for root sessions.
  *
  * The Code Mode guidance is included only when `codeMode` is enabled, because
  * the `tools.todo.*` aliases it references are not registered otherwise.
+ * `maxInProgress` selects the lifecycle clause: `1` reproduces the legacy block
+ * verbatim, `0` means unlimited, and larger values state the configured limit.
  */
-export const todoInstructions = (codeMode: boolean): string =>
-  codeMode
-    ? `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${TodoLifecycleInstructions}\n\n${TodoCodeModeInstructions}`
-    : `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${TodoLifecycleInstructions}`
+export const todoInstructions = (codeMode: boolean, maxInProgress: number): string => {
+  const lifecycle: string = todoLifecycleInstructions(maxInProgress)
+  return codeMode
+    ? `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${lifecycle}\n\n${TodoCodeModeInstructions}`
+    : `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${lifecycle}`
+}

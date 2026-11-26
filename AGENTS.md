@@ -24,7 +24,7 @@ bun run check && bun run test && bun run format:check # == `make test`, the CI g
 | `index.ts` | Server plugin: `Plugin.define({ id: "session-todo", effect: register })`. Owns the tools, the `read` RPC, the `updated` event, and the single `session.hook("context")`. |
 | `tui.tsx` | TUI plugin (`@opencode/plugin/tui`) — a separate entry point. Sidebar slot, `session.panel`, `/todos` command. |
 | `rpc.ts` | `TodoRpc` — the only contract between the two plugins. |
-| `todo.config.json` | Plugin config in the package root: `codeMode` toggles the `todo.write`/`todo.read` aliases, the `todo` namespace, and the Code Mode prompt block. Missing/invalid → `true`. Read by `src/config.ts`. |
+| `todo.config.json` | Plugin config in the package root: `codeMode` (default `true`) toggles the `todo.write`/`todo.read` aliases, the `todo` namespace, and the Code Mode prompt block; `maxInProgress` (default `1`, `0` = unlimited) caps concurrent `in_progress` on write. Invalid `maxInProgress` warns and falls back to `1`. Read by `src/config.ts`. |
 | `src/*.ts` | Pure logic: `model` (Effect schemas), `todotxt` (parse/render), `store` (fs + conflicts), `config` (plugin config), `diff`, `summary`, `sidebar` (projection), `instructions` (prompt strings). |
 | `test/*.test.ts` | One file per module, plus `plugin.test.ts` (end-to-end through an in-memory host) and `tui.test.ts` (mock TUI context). |
 
@@ -36,11 +36,11 @@ bun run check && bun run test && bun run format:check # == `make test`, the CI g
 ## Storage semantics (easy to break)
 
 - File: `<project>/.agents/sessions/<sessionID>/todo.txt`; `.agents/` is gitignored. Reading a missing file returns an empty list and creates nothing — only a write creates directories (0700).
-- Writes are temp-file + `rename`, serialized by an in-process `Semaphore(1)` (`src/store.ts`). There is no cross-process lock; do not claim concurrency safety beyond one process.
+- Writes are temp-file + `rename` (retried ×10, 10 ms apart on `EPERM`/`EACCES`/`EBUSY` for Windows readers holding the file open). One non-reentrant in-process `Semaphore(1)` serializes reads and writes (`src/store.ts`); `write` uses the internal `load`, never `read`. There is no cross-process lock; do not claim concurrency safety beyond one process.
 - Conflict detection: `previous` must equal the stored list exactly, order included, or the write fails and the file is untouched.
 - List order is semantic everywhere (conflict check, diff, summary, and `render`'s content-keyed date carry-over, which matches duplicate contents LIFO). Do not sort or dedupe without updating those.
 - Malformed lines abort both read and write with `todo.txt line N: …`; blank lines and a leading BOM are tolerated; a symlinked `todo.txt` is rejected.
-- Hard limits: at most one `in_progress` todo (schema-enforced), priorities `A/B/C` only, `diff` degrades to a full replace above `MAX_CELLS` (`src/diff.ts`), sidebar default is 5 items.
+- Hard limits: at most `maxInProgress` (`todo.config.json`, default `1`, `0` = unlimited) `in_progress` todos, enforced on write only in `makeTodoStoreWithLimit` (`src/store.ts`) after the CAS check and the unchanged-list no-op — reads never enforce it, so lowering the limit cannot strand a list. Priorities `A/B/C` only, `diff` degrades to a full replace above `MAX_CELLS` (`src/diff.ts`), sidebar default is 5 items (limited projection lists `in_progress` first in stored order, then pending).
 
 ## Tool & permission rules that bite
 
@@ -48,7 +48,7 @@ bun run check && bun run test && bun run format:check # == `make test`, the CI g
 - `options.permission` is **declarative only** in OpenCode V2 — it hides a tool but enforces nothing. Real gating is `allowed()` in `index.ts`, which re-implements the matcher (last matching rule wins) against action `todowrite` and resource `.agents/sessions/<id>/todo.txt`. `todoread`, and the aliases `todo.read`/`todo.write` when Code Mode is enabled, are all gated by `todowrite`.
 - Deny and ask are rejected outright: V2 exposes no approval prompt for custom tools, so the tools require an explicit allow rule.
 - `todowrite`/`todoread` are `codemode: false` (the model calls them by name); `todo.write`/`todo.read` are `codemode: true, pinned: true` aliases registered only while `todo.config.json` has `codeMode: true`. Any new directly-callable tool needs `codemode: false`.
-- `todoInstructions(codeMode)` is pushed into `event.system` only when a todo tool is visible, deduped by exact string equality — never reword it without checking the dedupe. The Code Mode block is appended only when `codeMode` is enabled.
+- `todoInstructions(codeMode, maxInProgress)` is pushed into `event.system` only when a todo tool is visible, deduped by exact string equality — never reword it without checking the dedupe. The Code Mode block is appended only when `codeMode` is enabled; the lifecycle clause states the limit (`1` reproduces the legacy text verbatim).
 
 ## Conventions
 

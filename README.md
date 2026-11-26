@@ -39,18 +39,26 @@ installed from npm). It is not set through the `options` block above.
 
 ```json
 {
-  "codeMode": true
+  "codeMode": true,
+  "maxInProgress": 1
 }
 ```
 
-- `true` (default; also used when the file is missing or invalid): the native
-  `todowrite`/`todoread` tools, plus the `todo.write`/`todo.read` Code Mode aliases,
-  the `todo` namespace, and Code Mode guidance in the injected instructions.
-- `false`: the native `todowrite`/`todoread` tools only — no Code Mode aliases,
+- `codeMode` (default `true`; also used when the file is missing or invalid):
+  the native `todowrite`/`todoread` tools, plus the `todo.write`/`todo.read`
+  Code Mode aliases, the `todo` namespace, and Code Mode guidance in the
+  injected instructions.
+  `false`: the native `todowrite`/`todoread` tools only — no Code Mode aliases,
   namespace, or guidance.
+- `maxInProgress` (default `1`; `0` = unlimited): the maximum number of todos
+  allowed to be `in_progress` at once. Enforced on `todowrite` only — reads
+  always succeed, so lowering the limit never strands an existing list. An
+  invalid value (negative, fractional, non-number) is logged and falls back to
+  `1` without touching `codeMode`.
 
-A malformed or unreadable file is logged and ignored, so it cannot prevent the
-plugin from loading. Updating the plugin package replaces this file, so re-apply
-`"codeMode": false` after an upgrade.
+A missing file keeps both defaults. A malformed/unreadable file or an invalid
+`codeMode` is logged and falls back for the whole file (defaults `codeMode:
+true`, `maxInProgress: 1`); a UTF-8 BOM is tolerated. Updating the plugin
+package replaces this file, so re-apply local changes after an upgrade.
 
 [MIT](LICENSE)

@@ -13,7 +13,7 @@ import { loadConfig, type TodoConfig } from "./src/config.ts"
 import { diffTodos } from "./src/diff.ts"
 import {
   todoInstructions,
-  TodoLifecycleInstructions,
+  todoLifecycleInstructions,
   TodoNamespaceDescription,
   TodoReadAliasDescription,
   TodoReadInstructions,
@@ -21,7 +21,12 @@ import {
   TodoWriteInstructions,
 } from "./src/instructions.ts"
 import { Snapshot, TodoError, Todos } from "./src/model.ts"
-import { makeTodoStore, SessionDirectory, type TodoStore, type WriteResult } from "./src/store.ts"
+import {
+  makeTodoStoreWithLimit,
+  SessionDirectory,
+  type TodoStore,
+  type WriteResult,
+} from "./src/store.ts"
 import { summarizeTodos } from "./src/summary.ts"
 
 const WriteInput = Schema.Struct({ previous: Todos, todos: Todos })
@@ -60,9 +65,10 @@ const allowed = (action: string, resource: string, rules: readonly Permission.Ru
 
 export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Scope.Scope> =>
   Effect.gen(function*(): Effect.fn.Return<void, unknown, Scope.Scope> {
-    const store: TodoStore = yield* makeTodoStore
     const config: TodoConfig = yield* loadConfig
-    const instructions: string = todoInstructions(config.codeMode)
+    const store: TodoStore = yield* makeTodoStoreWithLimit(config.maxInProgress)
+    const lifecycle: string = todoLifecycleInstructions(config.maxInProgress)
+    const instructions: string = todoInstructions(config.codeMode, config.maxInProgress)
     yield* ctx.session.hook(
       "context",
       (event): Effect.Effect<void> =>
@@ -227,7 +233,7 @@ export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Sco
       }
       editor.add({
         name: "todowrite",
-        description: `${TodoWriteInstructions}\n\n${TodoLifecycleInstructions}`,
+        description: `${TodoWriteInstructions}\n\n${lifecycle}`,
         input: WriteInput,
         output: Snapshot,
         options: { codemode: false, permission: "todowrite" },
@@ -235,7 +241,7 @@ export const register = (ctx: TodoPluginContext): Effect.Effect<void, never, Sco
       })
       editor.add({
         name: "todoread",
-        description: `${TodoReadInstructions}\n\n${TodoLifecycleInstructions}`,
+        description: `${TodoReadInstructions}\n\n${lifecycle}`,
         input: ReadInput,
         output: Snapshot,
         options: { codemode: false, permission: "todowrite" },

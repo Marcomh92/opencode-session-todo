@@ -1,11 +1,22 @@
 import { afterEach, expect, test } from "bun:test"
 import { Effect, Schema } from "effect"
 import type { Stats } from "node:fs"
-import { lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from "node:fs/promises"
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { type Snapshot, type TodoError, Todos } from "../src/model.ts"
-import { makeTodoStore, SessionDirectory, type TodoStore, type WriteResult } from "../src/store.ts"
+import { makeTodoStore, makeTodoStoreWithLimit, SessionDirectory } from "../src/store.ts"
+import type { TodoStore, WriteResult } from "../src/store.ts"
 
 const directories: Set<string> = new Set()
 
@@ -302,13 +313,15 @@ test("the Todos schema rejects malformed lists", (): void => {
   expect(
     Schema.decodeUnknownSync(Todos)([{ content: "Valid", status: "pending", priority: "medium" }]),
   ).toHaveLength(1)
+  expect(
+    Schema.decodeUnknownSync(Todos)([
+      { content: "One", status: "in_progress", priority: "high" },
+      { content: "Two", status: "in_progress", priority: "low" },
+    ]),
+  ).toHaveLength(2)
   const rejects = (input: unknown): void => {
     expect((): Todos => Schema.decodeUnknownSync(Todos)(input)).toThrow()
   }
-  rejects([
-    { content: "One", status: "in_progress", priority: "high" },
-    { content: "Two", status: "in_progress", priority: "low" },
-  ])
   rejects([{ content: "", status: "pending", priority: "high" }])
   rejects([{ content: "  padded  ", status: "pending", priority: "high" }])
   rejects([{ content: "Line\nbreak", status: "pending", priority: "high" }])
@@ -320,6 +333,103 @@ test("the Todos schema rejects malformed lists", (): void => {
   rejects([{ content: "Discuss pri:", status: "pending", priority: "high" }])
   rejects([{ content: "(A) Smuggled", status: "pending", priority: "high" }])
   rejects([{ content: "2026-01-01 Smuggled", status: "pending", priority: "high" }])
+})
+
+test("the default store rejects a write with two in_progress and leaves the file unchanged", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_limit_default")
+  const path: string = join(directory, ".agents", "sessions", "ses_limit_default", "todo.txt")
+  const stored: Todos = validTodos("Stored")
+  await Effect.runPromise(store.write(session, stored))
+  const before: { readonly inode: number; readonly modified: number } = await identity(path)
+  const overLimit: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "First", status: "in_progress", priority: "high" },
+    { content: "Second", status: "in_progress", priority: "low" },
+  ])
+  const error: TodoError | undefined = await failureOf(store.write(session, overLimit))
+  expect(error?._tag).toBe("TodoError")
+  expect(error?.message).toBe("At most 1 todo may be in_progress (got 2).")
+  const after: { readonly inode: number; readonly modified: number } = await identity(path)
+  expect(after).toEqual(before)
+  expect(await readFile(path, "utf8")).toBe("(A) Stored\n")
+  expect((await Effect.runPromise(store.read(session))).todos).toEqual(stored)
+})
+
+test("an unlimited store accepts two in_progress", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await Effect.runPromise(makeTodoStoreWithLimit(0))
+  const session: SessionDirectory = sessionDirectory(directory, "ses_limit_none")
+  const overLimit: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "First", status: "in_progress", priority: "high" },
+    { content: "Second", status: "in_progress", priority: "low" },
+  ])
+  const written: WriteResult = await Effect.runPromise(store.write(session, overLimit))
+  expect(written.todos).toEqual(overLimit)
+  expect((await Effect.runPromise(store.read(session))).todos).toEqual(overLimit)
+})
+
+test("a limit-2 store accepts two in_progress but rejects three", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await Effect.runPromise(makeTodoStoreWithLimit(2))
+  const session: SessionDirectory = sessionDirectory(directory, "ses_limit_two")
+  const path: string = join(directory, ".agents", "sessions", "ses_limit_two", "todo.txt")
+  const pair: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "First", status: "in_progress", priority: "high" },
+    { content: "Second", status: "in_progress", priority: "low" },
+  ])
+  await Effect.runPromise(store.write(session, pair))
+  expect((await Effect.runPromise(store.read(session))).todos).toEqual(pair)
+  const trio: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "First", status: "in_progress", priority: "high" },
+    { content: "Second", status: "in_progress", priority: "low" },
+    { content: "Third", status: "in_progress", priority: "medium" },
+  ])
+  const error: TodoError | undefined = await failureOf(store.write(session, trio))
+  expect(error?._tag).toBe("TodoError")
+  expect(error?.message).toBe("At most 2 todos may be in_progress (got 3).")
+  expect((await Effect.runPromise(store.read(session))).todos).toEqual(pair)
+  expect(await readFile(path, "utf8")).toBe(
+    "(A) First status:in_progress\n(C) Second status:in_progress\n",
+  )
+})
+
+test("a limit-1 store still reads an over-limit list", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const unlimited: TodoStore = await Effect.runPromise(makeTodoStoreWithLimit(0))
+  const limited: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_limit_read")
+  const overLimit: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "First", status: "in_progress", priority: "high" },
+    { content: "Second", status: "in_progress", priority: "low" },
+  ])
+  await Effect.runPromise(unlimited.write(session, overLimit))
+  expect((await Effect.runPromise(limited.read(session))).todos).toEqual(overLimit)
+})
+
+test("an identical over-limit resend is a successful no-op", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const unlimited: TodoStore = await Effect.runPromise(makeTodoStoreWithLimit(0))
+  const limited: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_limit_noop")
+  const sessionPath: string = join(directory, ".agents", "sessions", "ses_limit_noop")
+  const path: string = join(sessionPath, "todo.txt")
+  const overLimit: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "First", status: "in_progress", priority: "high" },
+    { content: "Second", status: "in_progress", priority: "low" },
+  ])
+  await Effect.runPromise(unlimited.write(session, overLimit))
+  const before: { readonly inode: number; readonly modified: number } = await identity(path)
+  const rewritten: WriteResult = await Effect.runPromise(limited.write(session, overLimit))
+  const after: { readonly inode: number; readonly modified: number } = await identity(path)
+  expect(rewritten.path).toBe(path)
+  expect(rewritten.todos).toEqual(overLimit)
+  expect(rewritten.previous).toEqual(overLimit)
+  expect(after).toEqual(before)
+  expect(await readFile(path, "utf8")).toBe(
+    "(A) First status:in_progress\n(C) Second status:in_progress\n",
+  )
+  expect(await readdir(sessionPath)).toEqual(["todo.txt"])
 })
 
 test("the SessionDirectory schema rejects relative directories and unsafe names", async (): Promise<void> => {
@@ -408,29 +518,33 @@ test("a duplicate disk status token fails read and write without touching the fi
   expect(await readdir(sessionPath)).toEqual(["todo.txt"])
 })
 
-test("read and write reject a symlinked todo file", async (): Promise<void> => {
-  const directory: string = await temporary()
-  const outside: string = await temporary()
-  const store: TodoStore = await newStore()
-  const session: SessionDirectory = sessionDirectory(directory, "ses_link")
-  const sessionPath: string = join(directory, ".agents", "sessions", "ses_link")
-  const path: string = join(sessionPath, "todo.txt")
-  const outsidePath: string = join(outside, "outside.txt")
-  await mkdir(sessionPath, { recursive: true })
-  await writeFile(outsidePath, "(A) Outside secret\n")
-  await symlink(outsidePath, path)
-  const readError: TodoError | undefined = await failureOf(store.read(session))
-  expect(readError?._tag).toBe("TodoError")
-  expect(readError?.message).toContain("must be a regular file")
-  const writeError: TodoError | undefined = await failureOf(
-    store.write(session, validTodos("Replacement")),
-  )
-  expect(writeError?._tag).toBe("TodoError")
-  expect(writeError?.message).toContain("must be a regular file")
-  expect(await readFile(outsidePath, "utf8")).toBe("(A) Outside secret\n")
-  expect((await lstat(path)).isSymbolicLink()).toBe(true)
-  expect(await readdir(sessionPath)).toEqual(["todo.txt"])
-})
+// File symlinks require Developer Mode/admin on Windows, so this runs on POSIX only.
+test.skipIf(process.platform === "win32")(
+  "read and write reject a symlinked todo file",
+  async (): Promise<void> => {
+    const directory: string = await temporary()
+    const outside: string = await temporary()
+    const store: TodoStore = await newStore()
+    const session: SessionDirectory = sessionDirectory(directory, "ses_link")
+    const sessionPath: string = join(directory, ".agents", "sessions", "ses_link")
+    const path: string = join(sessionPath, "todo.txt")
+    const outsidePath: string = join(outside, "outside.txt")
+    await mkdir(sessionPath, { recursive: true })
+    await writeFile(outsidePath, "(A) Outside secret\n")
+    await symlink(outsidePath, path)
+    const readError: TodoError | undefined = await failureOf(store.read(session))
+    expect(readError?._tag).toBe("TodoError")
+    expect(readError?.message).toContain("must be a regular file")
+    const writeError: TodoError | undefined = await failureOf(
+      store.write(session, validTodos("Replacement")),
+    )
+    expect(writeError?._tag).toBe("TodoError")
+    expect(writeError?.message).toContain("must be a regular file")
+    expect(await readFile(outsidePath, "utf8")).toBe("(A) Outside secret\n")
+    expect((await lstat(path)).isSymbolicLink()).toBe(true)
+    expect(await readdir(sessionPath)).toEqual(["todo.txt"])
+  },
+)
 
 test("read rejects a .agents symlink escaping the project", async (): Promise<void> => {
   const directory: string = await temporary()
@@ -441,7 +555,11 @@ test("read rejects a .agents symlink escaping the project", async (): Promise<vo
   const outsidePath: string = join(outsideDirectory, "todo.txt")
   await mkdir(outsideDirectory, { recursive: true })
   await writeFile(outsidePath, "(A) Foreign task\n")
-  await symlink(outside, join(directory, ".agents"))
+  await symlink(
+    outside,
+    join(directory, ".agents"),
+    process.platform === "win32" ? "junction" : "dir",
+  )
   const readError: TodoError | undefined = await failureOf(store.read(session))
   expect(await readFile(outsidePath, "utf8")).toBe("(A) Foreign task\n")
   expect(readError?._tag).toBe("TodoError")
@@ -457,7 +575,11 @@ test("write rejects a .agents symlink escaping the project", async (): Promise<v
   const outsidePath: string = join(outsideDirectory, "todo.txt")
   await mkdir(outsideDirectory, { recursive: true })
   await writeFile(outsidePath, "(A) Foreign task\n")
-  await symlink(outside, join(directory, ".agents"))
+  await symlink(
+    outside,
+    join(directory, ".agents"),
+    process.platform === "win32" ? "junction" : "dir",
+  )
   const writeError: TodoError | undefined = await failureOf(
     store.write(session, validTodos("Replacement")),
   )
@@ -517,3 +639,50 @@ test("concurrent writes and reads expose only complete snapshots", async (): Pro
   expect(updatedExpected).toContain(await readFile(path, "utf8"))
   expect(await readdir(sessionPath)).toEqual(["todo.txt"])
 })
+
+test("read and write reject a todo.txt directory without removing it", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_isdir")
+  const sessionPath: string = join(directory, ".agents", "sessions", "ses_isdir")
+  const path: string = join(sessionPath, "todo.txt")
+  await mkdir(sessionPath, { recursive: true })
+  await mkdir(path)
+  const readError: TodoError | undefined = await failureOf(store.read(session))
+  expect(readError?._tag).toBe("TodoError")
+  expect(readError?.message).toContain("todo.txt must be a regular file")
+  const writeError: TodoError | undefined = await failureOf(
+    store.write(session, validTodos("Replacement")),
+  )
+  expect(writeError?._tag).toBe("TodoError")
+  expect(writeError?.message).toContain("todo.txt must be a regular file")
+  expect((await lstat(path)).isDirectory()).toBe(true)
+  expect(await readdir(sessionPath)).toEqual(["todo.txt"])
+})
+
+// On POSIX, rename needs directory write permission — not file permission — so a
+// read-only todo.txt does not force rename failure. This runs on Windows only,
+// where replacing a read-only destination fails with EPERM/EACCES.
+test.skipIf(process.platform !== "win32")(
+  "a failed rename surfaces Cannot write and leaves no temp residue",
+  async (): Promise<void> => {
+    const directory: string = await temporary()
+    const store: TodoStore = await newStore()
+    const session: SessionDirectory = sessionDirectory(directory, "ses_rename_fail")
+    const sessionPath: string = join(directory, ".agents", "sessions", "ses_rename_fail")
+    const path: string = join(sessionPath, "todo.txt")
+    await Effect.runPromise(store.write(session, validTodos("Stored")))
+    await chmod(path, 0o444)
+    try {
+      const error: TodoError | undefined = await failureOf(
+        store.write(session, validTodos("Changed")),
+      )
+      expect(error?._tag).toBe("TodoError")
+      expect(error?.message).toContain("Cannot write")
+      expect(error?.message).toMatch(/EPERM|EACCES|EBUSY/)
+      expect(await readdir(sessionPath)).toEqual(["todo.txt"])
+    } finally {
+      await chmod(path, 0o600)
+    }
+  },
+)

@@ -22,6 +22,13 @@ export type TodoProjection =
 const incomplete = (todo: Todo): boolean =>
   todo.status === "pending" || todo.status === "in_progress"
 
+/**
+ * Projects the list for the sidebar.
+ *
+ * In limited mode, all `in_progress` items come first (original order), then
+ * pending items (original order), capped at the limit; `remaining` still counts
+ * every incomplete item. Full mode returns the stored order unchanged.
+ */
 export const projectTodos = (todos: Todos, mode: "full" | SidebarLimit): TodoProjection => {
   if (mode === "full" || todos.length <= mode) {
     return {
@@ -30,15 +37,15 @@ export const projectTodos = (todos: Todos, mode: "full" | SidebarLimit): TodoPro
       remaining: todos.reduce((count, todo): number => count + Number(incomplete(todo)), 0),
     }
   }
-  const items: Todo[] = []
   let remaining: number = 0
+  const active: Todo[] = []
+  const pending: Todo[] = []
   for (const todo of todos) {
     if (!incomplete(todo)) continue
     remaining += 1
-    if (todo.status === "in_progress") {
-      if (items.length === mode) items.pop()
-      items.unshift(todo)
-    } else if (items.length < mode) items.push(todo)
+    if (todo.status === "in_progress") active.push(todo)
+    else pending.push(todo)
   }
+  const items: Todo[] = [...active, ...pending].slice(0, mode)
   return { kind: "limited", items, remaining, total: todos.length }
 }

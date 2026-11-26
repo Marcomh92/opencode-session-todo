@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto"
 import type { Stats } from "node:fs"
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
-import { SessionName, Snapshot, Todo, TodoError, Todos } from "./model.ts"
+import { setTimeout as delay } from "node:timers/promises"
+import { inProgressCount, SessionName, Snapshot, Todo, TodoError, Todos } from "./model.ts"
 import { type Document, parse, render } from "./todotxt.ts"
 
 export const SessionDirectory = Schema.Struct({
@@ -54,6 +55,35 @@ const io = <A>(message: string, run: () => Promise<A>): Effect.Effect<A, TodoErr
 
 const missing = (error: unknown): boolean =>
   Schema.is(Schema.Struct({ code: Schema.Literal("ENOENT") }))(error)
+
+const RENAME_ATTEMPTS = 10
+const RENAME_RETRY_DELAY_MS = 10
+
+const transientRename = Schema.is(
+  Schema.Struct({ code: Schema.Literals(["EPERM", "EACCES", "EBUSY"]) }),
+)
+
+/**
+ * Renames a temporary file over `path`, retrying briefly when Windows refuses
+ * the replace because a reader still has the file open. The retry is bounded:
+ * `RENAME_ATTEMPTS` attempts, `RENAME_RETRY_DELAY_MS` apart (up to 90 ms of
+ * delay), then the original error surfaces. `EACCES` is included because
+ * Windows maps `ERROR_ACCESS_DENIED` to `EPERM` or `EACCES`.
+ */
+const renameWithRetry = async (temporary: string, path: string): Promise<void> => {
+  let lastError: unknown
+  for (let attempt = 0; attempt < RENAME_ATTEMPTS; attempt += 1) {
+    try {
+      await rename(temporary, path)
+      return
+    } catch (error) {
+      if (!transientRename(error)) throw error
+      lastError = error
+      if (attempt < RENAME_ATTEMPTS - 1) await delay(RENAME_RETRY_DELAY_MS)
+    }
+  }
+  throw lastError ?? new Error(`Cannot replace ${path}: rename was never attempted`)
+}
 
 const pathFor = (session: SessionDirectory): string =>
   join(session.directory, ".agents", "sessions", session.name, "todo.txt")
@@ -121,17 +151,30 @@ const ensureDirectory = Effect.fnUntraced(function*(
   })
 })
 
-export const makeTodoStore: Effect.Effect<TodoStore> = Effect.gen(
-  function*(): Effect.fn.Return<TodoStore> {
+/**
+ * Creates a store that enforces `maxInProgress` on every write.
+ *
+ * `maxInProgress` must be a non-negative safe integer. A limit of `0` disables
+ * the check. Reads never enforce the limit, so lowering it cannot strand an
+ * existing list. One store-wide lock serializes every session's reads and
+ * writes: replacing a file that an in-process reader still has open fails on
+ * Windows. The semaphore is not reentrant, so `write` must use the internal
+ * `load` and never `read`.
+ */
+export const makeTodoStoreWithLimit = (maxInProgress: number): Effect.Effect<TodoStore> =>
+  Effect.gen(function*(): Effect.fn.Return<TodoStore> {
     const lock: Semaphore.Semaphore = yield* Semaphore.make(1)
-    const read: TodoStore["read"] = Effect.fnUntraced(function*(
+    const read: TodoStore["read"] = (
       session: SessionDirectory,
-    ): Effect.fn.Return<Snapshot, TodoError> {
-      const path: string = pathFor(session)
-      yield* checkDirectory(session)
-      const document: Document = yield* load(path)
-      return { path, todos: document.todos }
-    })
+    ): Effect.Effect<Snapshot, TodoError> =>
+      lock.withPermit(
+        Effect.gen(function*(): Effect.fn.Return<Snapshot, TodoError> {
+          const path: string = pathFor(session)
+          yield* checkDirectory(session)
+          const document: Document = yield* load(path)
+          return { path, todos: document.todos }
+        }),
+      )
     const write: TodoStore["write"] = (
       session,
       todos,
@@ -152,6 +195,13 @@ export const makeTodoStore: Effect.Effect<TodoStore> = Effect.gen(
             if (previous.exists && sameTodos(todos, previous.todos)) {
               return { path, todos, previous: previous.todos }
             }
+            const active: number = inProgressCount(todos)
+            if (maxInProgress !== 0 && active > maxInProgress) {
+              const noun: string = maxInProgress === 1 ? "todo" : "todos"
+              const message: string =
+                `At most ${maxInProgress} ${noun} may be in_progress (got ${active}).`
+              return yield* new TodoError({ message })
+            }
             const temporary: string = `${path}.${randomUUID()}.tmp`
             const today: string = DateTime.formatIsoDateUtc(yield* DateTime.now)
             yield* io(`Cannot write ${path}`, async (): Promise<void> => {
@@ -161,7 +211,7 @@ export const makeTodoStore: Effect.Effect<TodoStore> = Effect.gen(
                   mode: 0o600,
                   flag: "wx",
                 })
-                await rename(temporary, path)
+                await renameWithRetry(temporary, path)
               } catch (error) {
                 await rm(temporary, { force: true })
                 throw error
@@ -172,5 +222,7 @@ export const makeTodoStore: Effect.Effect<TodoStore> = Effect.gen(
         ),
       )
     return { read, write }
-  },
-)
+  })
+
+/** Default store: at most one todo may be `in_progress`. */
+export const makeTodoStore: Effect.Effect<TodoStore> = makeTodoStoreWithLimit(1)

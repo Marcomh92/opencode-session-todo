@@ -14,28 +14,80 @@ export interface TodoConfig {
    * registered and no Code Mode guidance is injected.
    */
   readonly codeMode: boolean
+  /**
+   * Maximum number of todos allowed to be `in_progress` at once.
+   *
+   * Defaults to `1`. `0` means unlimited. Any other value must be a
+   * non-negative safe integer; invalid values are ignored with a warning so a
+   * bad setting cannot prevent the plugin from loading.
+   */
+  readonly maxInProgress: number
 }
 
-const ConfigFile = Schema.Struct({ codeMode: Schema.optional(Schema.Boolean) })
+const ConfigFile = Schema.Struct({
+  codeMode: Schema.optional(Schema.Boolean),
+  maxInProgress: Schema.optional(Schema.Unknown),
+})
 
 const configPath: string = fileURLToPath(new URL("../todo.config.json", import.meta.url))
 
-const defaultConfig: TodoConfig = { codeMode: true }
+const defaultConfig: TodoConfig = { codeMode: true, maxInProgress: 1 }
 
 const missing = (error: unknown): boolean =>
   Schema.is(Schema.Struct({ code: Schema.Literal("ENOENT") }))(error)
 
-// Windows editors may save JSON with a byte order mark, which JSON.parse rejects.
-const parse = (text: string): TodoConfig | undefined => {
+export type ParsedConfig =
+  | {
+    readonly _tag: "parsed"
+    readonly config: TodoConfig
+    readonly warnings: ReadonlyArray<string>
+  }
+  | { readonly _tag: "invalid"; readonly error: unknown }
+
+const isLimit = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 0
+
+/**
+ * Parses raw `todo.config.json` text.
+ *
+ * Exposed for tests: `loadConfig` adds file IO and warning logging around it.
+ * Missing keys fall back to `{ codeMode: true, maxInProgress: 1 }`, a UTF-8 BOM
+ * is tolerated, and `invalid` means the file itself could not be decoded. An
+ * invalid `maxInProgress` is reported per-field instead: it warns and falls
+ * back to `1` without changing `codeMode`.
+ */
+export const parseConfigText = (text: string): ParsedConfig => {
   try {
+    // Windows editors may save JSON with a byte order mark, which JSON.parse rejects.
     const decoded: typeof ConfigFile.Type = Schema.decodeUnknownSync(ConfigFile)(
       JSON.parse(text.replace(/^\uFEFF/, "")),
     )
-    return { codeMode: decoded.codeMode ?? defaultConfig.codeMode }
-  } catch {
-    return undefined
+    const warnings: string[] = []
+    let maxInProgress: number = defaultConfig.maxInProgress
+    if (decoded.maxInProgress !== undefined) {
+      if (isLimit(decoded.maxInProgress)) {
+        maxInProgress = decoded.maxInProgress
+      } else {
+        const value: string = String(decoded.maxInProgress)
+        warnings.push(
+          `Ignoring invalid maxInProgress ${value} in ${configPath}; `
+            + `using ${defaultConfig.maxInProgress}`,
+        )
+      }
+    }
+    return {
+      _tag: "parsed",
+      config: { codeMode: decoded.codeMode ?? defaultConfig.codeMode, maxInProgress },
+      warnings,
+    }
+  } catch (error) {
+    return { _tag: "invalid", error }
   }
 }
+
+const fallbackMessage = (reason: string): string =>
+  `${reason} at ${configPath}; falling back to `
+  + `codeMode: ${defaultConfig.codeMode}, maxInProgress: ${defaultConfig.maxInProgress}`
 
 type ConfigRead =
   | { readonly _tag: "text"; readonly text: string }
@@ -67,17 +119,18 @@ export const loadConfig: Effect.Effect<TodoConfig> = Effect.gen(function*(): Eff
   if (read._tag === "missing") return defaultConfig
   if (read._tag === "unreadable") {
     yield* Effect.logWarning(
-      `Ignoring unreadable todo configuration at ${configPath}; falling back to codeMode: ${defaultConfig.codeMode}`,
+      fallbackMessage("Ignoring unreadable todo configuration"),
       read.error,
     )
     return defaultConfig
   }
-  const config: TodoConfig | undefined = parse(read.text)
-  if (config === undefined) {
-    yield* Effect.logWarning(
-      `Ignoring invalid todo configuration at ${configPath}; falling back to codeMode: ${defaultConfig.codeMode}`,
-    )
+  const parsed: ParsedConfig = parseConfigText(read.text)
+  if (parsed._tag === "invalid") {
+    yield* Effect.logWarning(fallbackMessage("Ignoring invalid todo configuration"), parsed.error)
     return defaultConfig
   }
-  return config
+  for (const warning of parsed.warnings) {
+    yield* Effect.logWarning(warning)
+  }
+  return parsed.config
 })

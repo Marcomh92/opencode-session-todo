@@ -890,16 +890,6 @@ test("invalid todo input fails decoding before execute and creates no file", asy
       "empty priority token",
       { previous: [], todos: [{ content: "Discuss pri:", status: "pending", priority: "high" }] },
     ],
-    [
-      "two in_progress",
-      {
-        previous: [],
-        todos: [
-          { content: "First", status: "in_progress", priority: "high" },
-          { content: "Second", status: "in_progress", priority: "low" },
-        ],
-      },
-    ],
   ]
   for (const [label, input] of cases) {
     const directory: string = await temporary()
@@ -916,6 +906,26 @@ test("invalid todo input fails decoding before execute and creates no file", asy
     expect(host.events, label).toHaveLength(0)
     expect(await pathExists(join(directory, ".agents")), label).toBe(false)
   }
+})
+
+test("todowrite with two in_progress fails with a limit error and creates no file", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
+  const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const outcome: ToolOutcome = await runPlugin(
+    host,
+    writeOutcome(host, session, agent, [], [
+      { content: "First", status: "in_progress", priority: "high" },
+      { content: "Second", status: "in_progress", priority: "low" },
+    ]),
+  )
+  const failure: Tool.Error = expectToolError(outcome)
+  expect(failure.message).toBe("At most 1 todo may be in_progress (got 2).")
+  expect(host.events).toHaveLength(0)
+  expect(
+    await pathExists(join(directory, ".agents", "sessions", "ses_tools", "todo.txt")),
+  ).toBe(false)
 })
 
 test.skipIf(process.platform !== "win32")(
@@ -1011,7 +1021,8 @@ Replace this session’s TODO list.
 
 Read this session’s saved TODO list and storage path.
 
-- You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict.`
+- You MUST call \`todoread\` after the session was compressed or compacted, before acting on or updating the list again; the saved list may no longer be in context.
+- You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict; reuse the last returned list in all other cases.`
   const writeDescription: string = requireTool(host, "todowrite").description
   const readDescription: string = requireTool(host, "todoread").description
   expect(writeDescription).toStartWith(`${writeRules}\n\n`)
@@ -1041,7 +1052,8 @@ test("injected todo instructions carry compact Code Mode guidance with a sequent
   const rules: ReadonlyArray<string> = [
     "You SHOULD prefer Code Mode for TODO updates",
     "call `tools.todo.write` directly with that `previous` list; do not read first",
-    "Read with `tools.todo.read()` only when the saved list is unknown or a write reports a conflict",
+    "You MUST call `tools.todo.read()` after the session was compressed or compacted, before acting on or updating the list again",
+    "Otherwise read with `tools.todo.read()` only when the saved list is unknown or a write reports a conflict",
     "perform them sequentially in one execute call",
     "return only the final snapshot",
     "You MUST NOT use `Promise.all` for dependent TODO operations",

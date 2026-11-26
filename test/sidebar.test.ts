@@ -260,3 +260,54 @@ test("a limit of one shows only the active task when one exists", (): void => {
     total: 2,
   })
 })
+
+test("multiple active tasks come first in original order, then pending tasks, capped at the limit", (): void => {
+  const todos: Todos = decodeTodos([
+    { content: "Pending one", status: "pending", priority: "high" },
+    { content: "Active one", status: "in_progress", priority: "medium" },
+    { content: "Pending two", status: "pending", priority: "low" },
+    { content: "Active two", status: "in_progress", priority: "high" },
+    { content: "Pending three", status: "pending", priority: "medium" },
+    { content: "Finished one", status: "completed", priority: "low" },
+  ])
+  const visible: Todos = decodeTodos([
+    { content: "Active one", status: "in_progress", priority: "medium" },
+    { content: "Active two", status: "in_progress", priority: "high" },
+    { content: "Pending one", status: "pending", priority: "high" },
+  ])
+  expect(projectTodos(todos, limit(3))).toEqual({
+    kind: "limited",
+    items: visible,
+    remaining: 5,
+    total: 6,
+  })
+})
+
+test("active tasks alone beyond the limit show the first active tasks up to the limit", (): void => {
+  const todos: Todos = decodeTodos([
+    { content: "Pending one", status: "pending", priority: "high" },
+    { content: "Active one", status: "in_progress", priority: "high" },
+    { content: "Active two", status: "in_progress", priority: "medium" },
+    { content: "Active three", status: "in_progress", priority: "low" },
+    { content: "Pending two", status: "pending", priority: "medium" },
+  ])
+  const visible: Todos = decodeTodos([
+    { content: "Active one", status: "in_progress", priority: "high" },
+    { content: "Active two", status: "in_progress", priority: "medium" },
+  ])
+  expect(projectTodos(todos, limit(2))).toEqual({
+    kind: "limited",
+    items: visible,
+    remaining: 5,
+    total: 5,
+  })
+})
+
+test("a short list with two in_progress tasks keeps stored order with all incomplete remaining", (): void => {
+  const todos: Todos = decodeTodos([
+    { content: "Active one", status: "in_progress", priority: "high" },
+    { content: "Pending one", status: "pending", priority: "medium" },
+    { content: "Active two", status: "in_progress", priority: "low" },
+  ])
+  expect(projectTodos(todos, limit(5))).toEqual({ kind: "all", items: todos, remaining: 3 })
+})

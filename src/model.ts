@@ -20,23 +20,20 @@ export const Priority = Schema.Literals(["high", "medium", "low"])
 export const Todo = Schema.Struct({ content: Content, status: Status, priority: Priority })
 export type Todo = typeof Todo.Type
 
-export const Todos = Schema.Array(Todo)
-  .check(
-    Schema.makeFilter(
-      (todos: readonly Todo[]): boolean => {
-        let active: boolean = false
-        for (const todo of todos) {
-          if (todo.status !== "in_progress") continue
-          if (active) return false
-          active = true
-        }
-        return true
-      },
-      { message: "At most one todo may be in_progress" },
-    ),
-  )
-  .pipe(Schema.brand("TodoList"))
+export const Todos = Schema.Array(Todo).pipe(Schema.brand("TodoList"))
 export type Todos = typeof Todos.Type
+
+/**
+ * Counts the todos currently marked `in_progress`.
+ *
+ * The count is enforced against the configured limit on write, not on read, so
+ * lowering the limit never makes an existing `todo.txt` unreadable.
+ */
+export const inProgressCount = (todos: readonly Todo[]): number =>
+  todos.reduce(
+    (count: number, todo: Todo): number => count + (todo.status === "in_progress" ? 1 : 0),
+    0,
+  )
 
 export const SessionName = Schema.String.check(
   Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9_-]*$/),
