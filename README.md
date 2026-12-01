@@ -27,7 +27,7 @@ Add to `opencode.jsonc`:
 
 Reload OpenCode and reopen the TUI.
 
-- **Read and write** with `todoread` and `todowrite`, with conflict detection and change diffs.
+- **Read and write** with `todoread` and `todowrite`, with conflict detection and change diffs. Each write passes `previous` — an exact copy of the last returned list — so a stale update fails with item counts and a re-read-and-retry message instead of silently dropping tasks.
 - **Keep tasks in view** in the sidebar; open `/todos` for the full list.
 - **Own the file** at `.agents/sessions/<session-id>/todo.txt`.
 

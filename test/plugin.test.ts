@@ -417,9 +417,41 @@ test("register installs native todo tools plus codemode aliases under the todo n
   expect(host.namespaces).toHaveLength(1)
   expect(host.namespaces[0]?.name).toBe("todo")
   expect(host.namespaces[0]?.description).toContain("one execute call per update")
-  expect(host.namespaces[0]?.description).toContain("last known list")
-  expect(aliasWrite.description).toBe("Replace this session’s TODO list.")
-  expect(aliasRead.description).toBe("Read this session’s saved TODO list and storage path.")
+  expect(host.namespaces[0]?.description).toContain(
+    "pass `previous` as the exact `todos` array from the latest read or write",
+  )
+  expect(host.namespaces[0]?.description).toContain(
+    "read only when the saved list is unknown or a write reports a conflict",
+  )
+  expect(aliasWrite.description).toBe(
+    "Replace this session’s TODO list. `previous` must be the exact `todos` array from the latest read or write result — never retyped or edited.",
+  )
+  expect(aliasRead.description).toBe(
+    "Read this session’s saved TODO list and storage path. The returned `todos` array is the exact value the next write must pass as `previous`.",
+  )
+})
+
+test("todowrite input schema exposes the previous contract and requires both lists", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const host: TodoHost = makeHost({
+    directory,
+    sessions: new Map<string, Session.Info>(),
+    agents: new Map<string, Agent.Info>(),
+  })
+  await runPluginWithConfig(host, pinnedConfig, Effect.void)
+  const input: Tool.Info["input"] = requireTool(host, "todowrite").input
+  if (!Schema.isSchema(input)) throw new Error("Expected todowrite input to be an Effect schema")
+  const schema: { readonly properties?: unknown; readonly required?: unknown } =
+    Schema.toJsonSchemaDocument(input).schema
+  const properties = schema.properties as Record<string, { readonly description?: string }>
+  expect(properties.previous?.description).toContain("Exact copy of the `todos` array")
+  expect(properties.previous?.description).toContain("genuinely empty")
+  expect(properties.previous?.description).toContain("call `todoread` first")
+  expect(properties.todos?.description).toContain("complete new list")
+  expect(properties.todos?.description).toContain("Not a delta")
+  const required = schema.required as ReadonlyArray<string>
+  expect(required).toContain("previous")
+  expect(required).toContain("todos")
 })
 
 test("todowrite persists exact bytes and todoread returns the same list and path", async (): Promise<void> => {
@@ -587,6 +619,10 @@ test("codemode alias todowrite enforces the same permissions and conflicts as na
   )
   const failure: Tool.Error = expectToolError(stale)
   expect(failure.message).toContain("does not match the `previous` list")
+  expect(failure.message).toContain("(stored 1 item, received 0)")
+  expect(failure.message).toContain(
+    "retry todowrite with its `todos` array unchanged as `previous`",
+  )
   expect(failure.message).toContain("todoread")
   expect(await readFile(path, "utf8")).toBe("(A) Alpha\n")
   expect(host.events).toHaveLength(1)
@@ -762,7 +798,7 @@ test("todowrite content appends the full saved snapshot for changed and unchange
   expect(expectSuccess(unchanged).content).toBe("Todo list unchanged.\n\n" + snapshot)
 })
 
-test("todowrite fails on an unexpected stored list and instructs a fresh read", async (): Promise<void> => {
+test("todowrite fails on an unexpected stored list, reports stored/received counts, and instructs a fresh read", async (): Promise<void> => {
   const directory: string = await temporary()
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
@@ -784,8 +820,31 @@ test("todowrite fails on an unexpected stored list and instructs a fresh read", 
   )
   const failure: Tool.Error = expectToolError(stale)
   expect(failure.message).toContain("does not match the `previous` list")
+  expect(failure.message).toContain("(stored 1 item, received 0)")
+  expect(failure.message).toContain(
+    "retry todowrite with its `todos` array unchanged as `previous`",
+  )
   expect(failure.message).toContain("todoread")
   const path: string = join(directory, ".agents", "sessions", "ses_tools", "todo.txt")
+  expect(await readFile(path, "utf8")).toBe("(A) Alpha\n")
+  expect(host.events).toHaveLength(1)
+  const retyped: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    writeOutcome(
+      host,
+      session,
+      agent,
+      [{ content: "Beta", status: "pending", priority: "medium" }],
+      [{ content: "Gamma", status: "pending", priority: "low" }],
+    ),
+  )
+  const retypedFailure: Tool.Error = expectToolError(retyped)
+  expect(retypedFailure.message).toContain("does not match the `previous` list")
+  expect(retypedFailure.message).toContain("(stored 1 item, received 1)")
+  expect(retypedFailure.message).toContain(
+    "retry todowrite with its `todos` array unchanged as `previous`",
+  )
   expect(await readFile(path, "utf8")).toBe("(A) Alpha\n")
   expect(host.events).toHaveLength(1)
   const recovered: ToolOutcome = await runPluginWithConfig(
@@ -802,6 +861,36 @@ test("todowrite fails on an unexpected stored list and instructs a fresh read", 
   expectSuccess(recovered)
   expect(await readFile(path, "utf8")).toBe("(A) Alpha status:in_progress\n")
   expect(host.events).toHaveLength(2)
+  const grown: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    writeOutcome(
+      host,
+      session,
+      agent,
+      [{ content: "Alpha", status: "in_progress", priority: "high" }],
+      [
+        { content: "Alpha", status: "in_progress", priority: "high" },
+        { content: "Beta", status: "pending", priority: "medium" },
+      ],
+    ),
+  )
+  expectSuccess(grown)
+  const stalePlural: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    writeOutcome(host, session, agent, [], [
+      { content: "Gamma", status: "pending", priority: "low" },
+    ]),
+  )
+  const pluralFailure: Tool.Error = expectToolError(stalePlural)
+  expect(pluralFailure.message).toContain("does not match the `previous` list")
+  expect(pluralFailure.message).toContain("(stored 2 items, received 0)")
+  expect(pluralFailure.message).toContain(
+    "retry todowrite with its `todos` array unchanged as `previous`",
+  )
+  expect(await readFile(path, "utf8")).toBe("(A) Alpha status:in_progress\n(B) Beta\n")
+  expect(host.events).toHaveLength(3)
 })
 
 test("deny, ask, and unmatched rules reject todowrite without creating .agents", async (): Promise<void> => {
@@ -1079,17 +1168,21 @@ test("todo prompts reuse saved lists and reserve reads for unknown state or conf
   await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
   const writeRules: string = `### \`todowrite\`
 
-Replace this session’s TODO list.
+Replace this session’s TODO list. \`todos\` is the complete new list — every task you want to keep plus your changes, never a delta.
 
-- You MUST pass the last known saved list as \`previous\`; use \`[]\` when known empty.
-- You SHOULD reuse the returned saved list for subsequent writes.
-- On conflict, you MUST refresh the saved list and retry.`
+\`previous\` is a safety check, not a formality: it stops a stale update from silently dropping tasks you have forgotten about. When you no longer hold the list verbatim, reading it first refreshes your memory and may resurface work you still have to do.
+
+- You MUST pass as \`previous\` an exact copy of the \`todos\` array from your most recent \`todoread\` or \`todowrite\` result: same items, same order, same statuses, same priorities. Pass it verbatim — never retype, edit, drop, add, or recount it from memory or from a summary.
+- You MUST pass \`[]\` only when the stored list is genuinely empty (always the case for a session that has not written one yet), never as a guess or a default.
+- If you do not hold that array verbatim (after compaction, or only a summary) and do not know the stored list is empty, you MUST call \`todoread\` first and pass its \`todos\` array unchanged as \`previous\`.
+- On conflict, you MUST call \`todoread\` and retry with its \`todos\` array unchanged as \`previous\`; never patch a remembered list.`
   const readRules: string = `### \`todoread\`
 
-Read this session’s saved TODO list and storage path.
+Read this session’s saved TODO list and storage path. The returned \`todos\` array is the exact value the next \`todowrite\` must pass as \`previous\`.
 
 - You MUST call \`todoread\` after the session was compressed or compacted, before acting on or updating the list again; the saved list may no longer be in context.
-- You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict; reuse the last returned list in all other cases.`
+- You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict; reuse the last returned list in all other cases.
+- When you read, copy the returned \`todos\` array into \`previous\` verbatim — never retype or edit it.`
   const writeDescription: string = requireTool(host, "todowrite").description
   const readDescription: string = requireTool(host, "todoread").description
   expect(writeDescription).toStartWith(`${writeRules}\n\n`)
@@ -1099,10 +1192,6 @@ Read this session’s saved TODO list and storage path.
   expect(event.system).toHaveLength(1)
   const injected: string = event.system[0]?.text ?? ""
   expect(injected).toStartWith(`${writeRules}\n\n${readRules}\n\n`)
-  for (const text of [writeDescription, readDescription, injected]) {
-    expect(text).not.toContain("Use it to obtain the `previous` list")
-    expect(text).not.toContain("take `previous` from the latest todoread or todowrite result")
-  }
 })
 
 test("injected todo instructions carry compact Code Mode guidance with a sequential example", async (): Promise<void> => {
@@ -1118,7 +1207,7 @@ test("injected todo instructions carry compact Code Mode guidance with a sequent
   const injected: string = event.system[0]?.text ?? ""
   const rules: ReadonlyArray<string> = [
     "You SHOULD prefer Code Mode for TODO updates",
-    "call `tools.todo.write` directly with that `previous` list; do not read first",
+    "When the exact `todos` array from an earlier read or write is still in context, call `tools.todo.write` directly with it as `previous`; do not read first",
     "You MUST call `tools.todo.read()` after the session was compressed or compacted, before acting on or updating the list again",
     "Otherwise read with `tools.todo.read()` only when the saved list is unknown or a write reports a conflict",
     "perform them sequentially in one execute call",

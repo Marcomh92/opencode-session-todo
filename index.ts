@@ -29,7 +29,19 @@ import {
 } from "./src/store.ts"
 import { summarizeTodos } from "./src/summary.ts"
 
-const WriteInput = Schema.Struct({ previous: Todos, todos: Todos })
+// The `previous` contract is deliberately restated at every model-facing
+// point: this parameter schema, `TodoWriteInstructions`/`TodoReadInstructions`,
+// the `todo.*` alias and namespace descriptions, and the `src/store.ts`
+// conflict message. Keep them in one voice when editing any of them.
+const WriteInput = Schema.Struct({
+  previous: Todos.annotate({
+    description:
+      "Required. Exact copy of the `todos` array from your most recent `todoread` or `todowrite` result: same items, same order, same statuses, same priorities. Pass [] only when the stored list is genuinely empty — never as a guess or a default. If you do not hold that array verbatim and do not know the stored list is empty, call `todoread` first and pass its `todos` array unchanged.",
+  }),
+  todos: Todos.annotate({
+    description: "The complete new list: every task to keep plus your changes. Not a delta.",
+  }),
+})
 const ReadInput = Schema.Struct({})
 
 const toolError = (error: TodoError): Tool.Error => new Tool.Error({ message: error.message })

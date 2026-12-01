@@ -193,9 +193,14 @@ export const makeTodoStoreWithLimit = (maxInProgress: number): Effect.Effect<Tod
             yield* ensureDirectory(session)
             const previous: LoadedDocument = yield* load(path)
             if (expected !== undefined && !sameTodos(expected, previous.todos)) {
+              // Contrasting counts catch the "appended to `previous`" failure.
+              // A recount of the same length is not detectable here, so the
+              // remedy must still demand a verbatim copy.
+              const stored: number = previous.todos.length
+              const noun: string = stored === 1 ? "item" : "items"
               return yield* new TodoError({
                 message:
-                  "The stored todo list does not match the `previous` list you sent. Use todoread, then retry todowrite with the refreshed `previous` list.",
+                  `The stored todo list does not match the \`previous\` list you sent (stored ${stored} ${noun}, received ${expected.length}). Call todoread, then retry todowrite with its \`todos\` array unchanged as \`previous\`; do not retype or edit it.`,
               })
             }
             if (previous.exists && sameTodos(todos, previous.todos)) {

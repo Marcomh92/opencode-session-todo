@@ -1,17 +1,21 @@
 export const TodoWriteInstructions: string = `### \`todowrite\`
 
-Replace this session’s TODO list.
+Replace this session’s TODO list. \`todos\` is the complete new list — every task you want to keep plus your changes, never a delta.
 
-- You MUST pass the last known saved list as \`previous\`; use \`[]\` when known empty.
-- You SHOULD reuse the returned saved list for subsequent writes.
-- On conflict, you MUST refresh the saved list and retry.`
+\`previous\` is a safety check, not a formality: it stops a stale update from silently dropping tasks you have forgotten about. When you no longer hold the list verbatim, reading it first refreshes your memory and may resurface work you still have to do.
+
+- You MUST pass as \`previous\` an exact copy of the \`todos\` array from your most recent \`todoread\` or \`todowrite\` result: same items, same order, same statuses, same priorities. Pass it verbatim — never retype, edit, drop, add, or recount it from memory or from a summary.
+- You MUST pass \`[]\` only when the stored list is genuinely empty (always the case for a session that has not written one yet), never as a guess or a default.
+- If you do not hold that array verbatim (after compaction, or only a summary) and do not know the stored list is empty, you MUST call \`todoread\` first and pass its \`todos\` array unchanged as \`previous\`.
+- On conflict, you MUST call \`todoread\` and retry with its \`todos\` array unchanged as \`previous\`; never patch a remembered list.`
 
 export const TodoReadInstructions: string = `### \`todoread\`
 
-Read this session’s saved TODO list and storage path.
+Read this session’s saved TODO list and storage path. The returned \`todos\` array is the exact value the next \`todowrite\` must pass as \`previous\`.
 
 - You MUST call \`todoread\` after the session was compressed or compacted, before acting on or updating the list again; the saved list may no longer be in context.
-- You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict; reuse the last returned list in all other cases.`
+- You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict; reuse the last returned list in all other cases.
+- When you read, copy the returned \`todos\` array into \`previous\` verbatim — never retype or edit it.`
 
 const AtMostOneInProgress: string = "You MUST keep at most one task in_progress."
 
@@ -35,7 +39,7 @@ The following rules apply only when a TODO list is needed or already tracks unfi
 export const TodoCodeModeInstructions: string = `### Code Mode
 
 - You SHOULD prefer Code Mode for TODO updates.
-- When the current list is known, call \`tools.todo.write\` directly with that \`previous\` list; do not read first.
+- When the exact \`todos\` array from an earlier read or write is still in context, call \`tools.todo.write\` directly with it as \`previous\`; do not read first.
 - You MUST call \`tools.todo.read()\` after the session was compressed or compacted, before acting on or updating the list again.
 - Otherwise read with \`tools.todo.read()\` only when the saved list is unknown or a write reports a conflict.
 - When you need both, perform them sequentially in one execute call: await the read, pass the returned \`todos\` as \`previous\`, await the write, and return only the final snapshot.
@@ -50,13 +54,14 @@ return await tools.todo.write({
 })
 \`\`\``
 
-export const TodoWriteAliasDescription: string = "Replace this session’s TODO list."
+export const TodoWriteAliasDescription: string =
+  "Replace this session’s TODO list. `previous` must be the exact `todos` array from the latest read or write result — never retyped or edited."
 
 export const TodoReadAliasDescription: string =
-  "Read this session’s saved TODO list and storage path."
+  "Read this session’s saved TODO list and storage path. The returned `todos` array is the exact value the next write must pass as `previous`."
 
 export const TodoNamespaceDescription: string =
-  "Session TODO list tools. Prefer one execute call per update: write with the last known list; read only when the saved list is unknown or a write reports a conflict."
+  "Session TODO list tools. Prefer one execute call per update: pass `previous` as the exact `todos` array from the latest read or write; read only when the saved list is unknown or a write reports a conflict."
 
 /**
  * Builds the lifecycle block for a configured number of concurrent
