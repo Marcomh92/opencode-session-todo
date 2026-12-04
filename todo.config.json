@@ -1,4 +1,7 @@
 {
   "codeMode": false,
-  "maxInProgress": 0
+  "maxInProgress": 0,
+  "nudgeEnabled": true,
+  "nudgeForce": "soft",
+  "nudgeInterval": 10
 }

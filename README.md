@@ -28,6 +28,7 @@ Add to `opencode.jsonc`:
 Reload OpenCode and reopen the TUI.
 
 - **Read and write** with `todoread` and `todowrite`, with conflict detection and change diffs. Each write passes `previous` — the last returned `todos` array unchanged (the whole `{ path, todos }` read result is also accepted) — so a stale update fails with a diagnosed conflict message and a re-read-and-retry remedy instead of silently dropping tasks. Every write reply ends with a labeled, copyable Next-`previous` block carrying the new list.
+- **Stay reminded** by an automatic TODO nudge: every Nth model request counted since the last todo read (including tool-loop steps) re-injects the stored list in-flight so long runs keep it current — a recent read delays the next reminder instead of triggering an immediate one. Soft mode appends a tail message (cheapest cache position); strong mode folds the reminder into your own turn. Nothing is persisted and the user never sees it.
 - **Keep tasks in view** in the sidebar; open `/todos` for the full list.
 - **Own the file** at `.agents/sessions/<session-id>/todo.txt`.
 
@@ -40,7 +41,10 @@ installed from npm). It is not set through the `options` block above.
 ```json
 {
   "codeMode": true,
-  "maxInProgress": 1
+  "maxInProgress": 1,
+  "nudgeEnabled": true,
+  "nudgeForce": "soft",
+  "nudgeInterval": 5
 }
 ```
 
@@ -55,10 +59,29 @@ installed from npm). It is not set through the `options` block above.
   always succeed, so lowering the limit never strands an existing list. An
   invalid value (negative, fractional, non-number) is logged and falls back to
   `1` without touching `codeMode`.
+- `nudgeEnabled` (default `true`): when `false`, no automatic reminder is ever
+  injected.
+- `nudgeForce` (default `"soft"`): `"soft"` appends a separate synthetic user
+  message at the tail (cheapest prompt-cache position); `"strong"` folds the
+  reminder into the last real user message instead. An invalid value is logged
+  and falls back to `"soft"`.
+- `nudgeInterval` (default `5`): a reminder is delivered every Nth model
+  request counted since the last todo read (`todoread` or the `todo.read` alias; tool-loop steps
+  and retries count, retries observe the same phase). With no read in history, counting
+  starts at the conversation start, matching the old every-Nth-request cadence. Reads
+  reset the phase; writes never do. Must be a positive safe integer; an invalid value is logged
+  and falls back to `5`. A read on an already-due request takes effect on the following
+  request. When the tail holds an unanswered assistant `tool-call`, a soft delivery skips
+  that request without shifting the cadence.
 
-A missing file keeps both defaults. A malformed/unreadable file or an invalid
+A missing file keeps all defaults. A malformed/unreadable file or an invalid
 `codeMode` is logged and falls back for the whole file (defaults `codeMode:
-true`, `maxInProgress: 1`); a UTF-8 BOM is tolerated. Updating the plugin
+true`, `maxInProgress: 1`, nudge `enabled: true`, `force: "soft"`,
+`interval: 5`); a UTF-8 BOM is tolerated. Invalid per-field
+`maxInProgress`/`nudgeEnabled`/`nudgeForce`/`nudgeInterval` values are logged
+and fall back independently without changing the other fields. A nested
+`"nudge"` object is ignored with a warning — use the flat `nudgeEnabled`,
+`nudgeForce`, and `nudgeInterval` keys. Updating the plugin
 package replaces this file, so re-apply local changes after an upgrade.
 
 [MIT](LICENSE)

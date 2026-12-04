@@ -2,6 +2,25 @@ import { Effect, Schema } from "effect"
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 
+/** Delivery side for the automatic TODO reminder. */
+export type NudgeForce = "soft" | "strong"
+
+/** Automatic TODO reminder settings. */
+export interface NudgeConfig {
+  /** When `false`, no reminder is ever injected. Defaults to `true`. */
+  readonly enabled: boolean
+  /**
+   * `"soft"` inserts a separate synthetic user message; `"strong"` folds the
+   * reminder into the last real user message. Defaults to `"soft"`.
+   */
+  readonly force: NudgeForce
+  /**
+   * Deliver a reminder on every Nth model request (including tool-loop steps
+   * within one user turn). Defaults to `5`; must be a positive safe integer.
+   */
+  readonly interval: number
+}
+
 /**
  * Plugin configuration, read from `todo.config.json` in the plugin's own
  * directory (the package root, next to `index.ts`).
@@ -22,16 +41,30 @@ export interface TodoConfig {
    * bad setting cannot prevent the plugin from loading.
    */
   readonly maxInProgress: number
+  /**
+   * Automatic reminder settings. Optional so an explicit `registerWithConfig`
+   * caller keeps the previous shape; `loadConfig` always resolves it.
+   */
+  readonly nudge?: NudgeConfig
 }
 
 const ConfigFile = Schema.Struct({
   codeMode: Schema.optional(Schema.Boolean),
   maxInProgress: Schema.optional(Schema.Unknown),
+  nudgeEnabled: Schema.optional(Schema.Unknown),
+  nudgeForce: Schema.optional(Schema.Unknown),
+  nudgeInterval: Schema.optional(Schema.Unknown),
 })
 
 const configPath: string = fileURLToPath(new URL("../todo.config.json", import.meta.url))
 
-const defaultConfig: TodoConfig = { codeMode: true, maxInProgress: 1 }
+export const defaultNudge: NudgeConfig = Object.freeze({
+  enabled: true,
+  force: "soft",
+  interval: 5,
+})
+
+const defaultConfig: TodoConfig = { codeMode: true, maxInProgress: 1, nudge: defaultNudge }
 
 const missing = (error: unknown): boolean =>
   Schema.is(Schema.Struct({ code: Schema.Literal("ENOENT") }))(error)
@@ -47,37 +80,64 @@ export type ParsedConfig =
 const isLimit = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0
 
+const isInterval = (value: unknown): value is number =>
+  typeof value === "number" && Number.isSafeInteger(value) && value >= 1
+
+const invalid = (key: string, value: unknown, fallback: unknown): string =>
+  `Ignoring invalid ${key} ${String(value)} in ${configPath}; using ${String(fallback)}`
+
 /**
  * Parses raw `todo.config.json` text.
  *
  * Exposed for tests: `loadConfig` adds file IO and warning logging around it.
- * Missing keys fall back to `{ codeMode: true, maxInProgress: 1 }`, a UTF-8 BOM
- * is tolerated, and `invalid` means the file itself could not be decoded. An
- * invalid `maxInProgress` is reported per-field instead: it warns and falls
- * back to `1` without changing `codeMode`.
+ * Missing keys fall back to `{ codeMode: true, maxInProgress: 1, nudge: defaultNudge }`,
+ * a UTF-8 BOM is tolerated, and `invalid` means the file itself could not be
+ * decoded. Invalid per-field values are reported as warnings and fall back
+ * without changing the other fields.
  */
 export const parseConfigText = (text: string): ParsedConfig => {
   try {
     // Windows editors may save JSON with a byte order mark, which JSON.parse rejects.
-    const decoded: typeof ConfigFile.Type = Schema.decodeUnknownSync(ConfigFile)(
-      JSON.parse(text.replace(/^\uFEFF/, "")),
-    )
+    const raw: unknown = JSON.parse(text.replace(/^\uFEFF/, ""))
+    const decoded: typeof ConfigFile.Type = Schema.decodeUnknownSync(ConfigFile)(raw)
     const warnings: string[] = []
+    if (typeof raw === "object" && raw !== null && Object.hasOwn(raw, "nudge")) {
+      warnings.push(
+        `Ignoring unsupported nested "nudge" in ${configPath}; `
+          + `use nudgeEnabled, nudgeForce, and nudgeInterval`,
+      )
+    }
     let maxInProgress: number = defaultConfig.maxInProgress
     if (decoded.maxInProgress !== undefined) {
       if (isLimit(decoded.maxInProgress)) {
         maxInProgress = decoded.maxInProgress
       } else {
-        const value: string = String(decoded.maxInProgress)
-        warnings.push(
-          `Ignoring invalid maxInProgress ${value} in ${configPath}; `
-            + `using ${defaultConfig.maxInProgress}`,
-        )
+        warnings.push(invalid("maxInProgress", decoded.maxInProgress, defaultConfig.maxInProgress))
       }
+    }
+    let nudge: NudgeConfig = defaultNudge
+    if (decoded.nudgeEnabled !== undefined && typeof decoded.nudgeEnabled !== "boolean") {
+      warnings.push(invalid("nudgeEnabled", decoded.nudgeEnabled, defaultNudge.enabled))
+    } else if (decoded.nudgeEnabled !== undefined) {
+      nudge = { ...nudge, enabled: decoded.nudgeEnabled }
+    }
+    if (
+      decoded.nudgeForce !== undefined
+      && decoded.nudgeForce !== "soft"
+      && decoded.nudgeForce !== "strong"
+    ) {
+      warnings.push(invalid("nudgeForce", decoded.nudgeForce, defaultNudge.force))
+    } else if (decoded.nudgeForce !== undefined) {
+      nudge = { ...nudge, force: decoded.nudgeForce }
+    }
+    if (decoded.nudgeInterval !== undefined && !isInterval(decoded.nudgeInterval)) {
+      warnings.push(invalid("nudgeInterval", decoded.nudgeInterval, defaultNudge.interval))
+    } else if (decoded.nudgeInterval !== undefined) {
+      nudge = { ...nudge, interval: decoded.nudgeInterval }
     }
     return {
       _tag: "parsed",
-      config: { codeMode: decoded.codeMode ?? defaultConfig.codeMode, maxInProgress },
+      config: { codeMode: decoded.codeMode ?? defaultConfig.codeMode, maxInProgress, nudge },
       warnings,
     }
   } catch (error) {
@@ -87,7 +147,8 @@ export const parseConfigText = (text: string): ParsedConfig => {
 
 const fallbackMessage = (reason: string): string =>
   `${reason} at ${configPath}; falling back to `
-  + `codeMode: ${defaultConfig.codeMode}, maxInProgress: ${defaultConfig.maxInProgress}`
+  + `codeMode: ${defaultConfig.codeMode}, maxInProgress: ${defaultConfig.maxInProgress}, `
+  + `nudge: ${JSON.stringify(defaultNudge)}`
 
 type ConfigRead =
   | { readonly _tag: "text"; readonly text: string }

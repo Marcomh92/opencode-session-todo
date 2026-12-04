@@ -9,7 +9,7 @@ import { Tool } from "@opencode/schema/tool"
 import { Effect, Schema, type Scope } from "effect"
 import { resolve } from "node:path"
 import { TodoRpc } from "./rpc.ts"
-import { loadConfig, type TodoConfig } from "./src/config.ts"
+import { defaultNudge, loadConfig, type NudgeConfig, type TodoConfig } from "./src/config.ts"
 import { diffTodos } from "./src/diff.ts"
 import {
   todoInstructions,
@@ -21,6 +21,7 @@ import {
   TodoWriteInstructions,
 } from "./src/instructions.ts"
 import { Snapshot, TodoError, Todos } from "./src/model.ts"
+import { deliverNudge, modelRequestIndex, nudgeDue, todoNudgeText } from "./src/nudge.ts"
 import {
   makeTodoStoreWithLimit,
   SessionDirectory,
@@ -89,7 +90,9 @@ const allowed = (action: string, resource: string, rules: readonly Permission.Ru
  * explicit configuration; the caller is responsible for supplying a valid one
  * (`loadConfig` performs that sanitization on the packaged path).
  * `maxInProgress` must be a non-negative safe integer, where `0` means
- * unlimited.
+ * unlimited. `nudge` is optional: when omitted or partially supplied, missing
+ * fields fall back to `defaultNudge` (`enabled: true`, `force: "soft"`,
+ * `interval: 5`). Unlike `maxInProgress`, a supplied `nudge` is not validated.
  */
 export const registerWithConfig = (
   ctx: TodoPluginContext,
@@ -99,37 +102,7 @@ export const registerWithConfig = (
     const store: TodoStore = yield* makeTodoStoreWithLimit(config.maxInProgress)
     const lifecycle: string = todoLifecycleInstructions(config.maxInProgress)
     const instructions: string = todoInstructions(config.codeMode, config.maxInProgress)
-    yield* ctx.session.hook(
-      "context",
-      (event): Effect.Effect<void> =>
-        Effect.gen(function*(): Effect.fn.Return<void> {
-          if (!Object.hasOwn(event.tools, "todowrite") && !Object.hasOwn(event.tools, "todoread")) {
-            return
-          }
-          const root: boolean = yield* ctx.session.get({ sessionID: event.sessionID }).pipe(
-            Effect.match({
-              onSuccess: (session): boolean => session.parentID === undefined,
-              onFailure: (): boolean => false,
-            }),
-          )
-          if (!root) {
-            delete event.tools.todowrite
-            delete event.tools.todoread
-            return
-          }
-          if (!Object.hasOwn(event.tools, "todowrite") || !Object.hasOwn(event.tools, "todoread")) {
-            return
-          }
-          if (
-            event.system.some(
-              (part): boolean => part.type === "text" && part.text === instructions,
-            )
-          ) {
-            return
-          }
-          event.system.push({ type: "text", text: instructions })
-        }),
-    )
+    const nudge: NudgeConfig = { ...defaultNudge, ...config.nudge }
     const getSession = Effect.fnUntraced(function*(
       sessionID: Session.ID,
     ): Effect.fn.Return<Session.Info, TodoError> {
@@ -193,11 +166,76 @@ export const registerWithConfig = (
         name: session.id,
       }).pipe(Effect.mapError((error): TodoError => new TodoError({ message: error.message })))
 
+    /**
+     * Injects the reminder when the current request is due.
+     *
+     * The installed host exposes separate hooks for compaction, title, and
+     * generate; this hook's event is the primary `SessionContext` and carries no
+     * `kind` discriminator. The `todowrite` gate is what keeps a reminder out of
+     * any auxiliary request. A path or read failure is logged and skipped; the
+     * model request must never fail because of a nudge.
+     */
+    const deliverTodoNudge = Effect.fnUntraced(function*(
+      event: SessionContext,
+      session: Session.Info,
+    ): Effect.fn.Return<void> {
+      if (!nudge.enabled || !nudgeDue(nudge, event.messages)) return
+      const target: SessionDirectory | undefined = yield* directoryFor(session).pipe(
+        Effect.catch(
+          (error): Effect.Effect<undefined> =>
+            Effect.logWarning(`Todo reminder skipped for ${event.sessionID}: ${error.message}`)
+              .pipe(Effect.as(undefined)),
+        ),
+      )
+      if (target === undefined) return
+      const snapshot: Snapshot | undefined = yield* store.read(target).pipe(
+        Effect.catch(
+          (error): Effect.Effect<undefined> =>
+            Effect.logWarning(`Todo reminder skipped for ${event.sessionID}: ${error.message}`)
+              .pipe(Effect.as(undefined)),
+        ),
+      )
+      if (snapshot === undefined) return
+      const requestIndex: number = modelRequestIndex(event.messages)
+      deliverNudge(event.messages, todoNudgeText(snapshot.todos), nudge.force, {
+        sessionID: event.sessionID,
+        requestIndex,
+      })
+    })
+
     const read = Effect.fnUntraced(function*(
       sessionID: Session.ID,
     ): Effect.fn.Return<Snapshot, TodoError> {
       return yield* store.read(yield* directoryFor(yield* getSession(sessionID)))
     })
+
+    yield* ctx.session.hook(
+      "context",
+      (event): Effect.Effect<void> =>
+        Effect.gen(function*(): Effect.fn.Return<void> {
+          const hasWrite: boolean = Object.hasOwn(event.tools, "todowrite")
+          const hasRead: boolean = Object.hasOwn(event.tools, "todoread")
+          if (!hasWrite && !hasRead) return
+          const session: Session.Info | undefined = yield* getSession(event.sessionID).pipe(
+            Effect.match({
+              onSuccess: (info): Session.Info => info,
+              onFailure: (): undefined => undefined,
+            }),
+          )
+          if (session === undefined || session.parentID !== undefined) {
+            delete event.tools.todowrite
+            delete event.tools.todoread
+            return
+          }
+          if (hasWrite && hasRead) {
+            const present: boolean = event.system.some(
+              (part): boolean => part.type === "text" && part.text === instructions,
+            )
+            if (!present) event.system.push({ type: "text", text: instructions })
+          }
+          if (hasWrite) yield* deliverTodoNudge(event, session)
+        }),
+    )
 
     const rpcHandlers: RpcHandlers<typeof TodoRpc> = {
       read: (input, context): ReturnType<RpcHandlers<typeof TodoRpc>["read"]> =>
