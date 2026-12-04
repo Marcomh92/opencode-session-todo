@@ -33,13 +33,18 @@ import { summarizeTodos } from "./src/summary.ts"
 // point: this parameter schema, `TodoWriteInstructions`/`TodoReadInstructions`,
 // the `todo.*` alias and namespace descriptions, and the `src/store.ts`
 // conflict message. Keep them in one voice when editing any of them.
+// The wrapper branch accepts the whole `todoread` result (`{ path, todos }`)
+// as well as a bare `{ todos }`; `executeWrite` normalizes both to `Todos`.
+const Previous = Schema.Union([Todos, Schema.Struct({ todos: Todos })])
+const isTodoList = (previous: typeof Previous.Type): previous is Todos => Array.isArray(previous)
 const WriteInput = Schema.Struct({
-  previous: Todos.annotate({
+  previous: Previous.annotate({
     description:
-      "Required. Exact copy of the `todos` array from your most recent `todoread` or `todowrite` result: same items, same order, same statuses, same priorities. Pass [] only when the stored list is genuinely empty — never as a guess or a default. If you do not hold that array verbatim and do not know the stored list is empty, call `todoread` first and pass its `todos` array unchanged.",
+      "Required. The OLD todo list from your most recent `todoread` or `todowrite` result: pass its `todos` array unchanged — same items, same order, same statuses, same priorities. The whole `{ path, todos }` result is also accepted. Never pass the new `todos` list, a summary, or a re-typed copy. Pass [] only when you have read the list and it is empty; a new session's list is empty.",
   }),
   todos: Todos.annotate({
-    description: "The complete new list: every task to keep plus your changes. Not a delta.",
+    description:
+      "The complete NEW list: every task to keep plus your changes. Not a delta. Each item is { content, status, priority }.",
   }),
 })
 const ReadInput = Schema.Struct({})
@@ -216,7 +221,8 @@ export const registerWithConfig = (
       const target: SessionDirectory = yield* directoryFor(session).pipe(
         Effect.mapError(toolError),
       )
-      const saved: WriteResult = yield* store.write(target, input.todos, input.previous).pipe(
+      const expected: Todos = isTodoList(input.previous) ? input.previous : input.previous.todos
+      const saved: WriteResult = yield* store.write(target, input.todos, expected).pipe(
         Effect.mapError(toolError),
       )
       const diff: string = diffTodos(saved.previous, saved.todos)
@@ -234,9 +240,12 @@ export const registerWithConfig = (
         )
       const snapshot: Snapshot = { path: saved.path, todos: saved.todos }
       const message: string = diff === "" ? "Todo list unchanged." : `Todo list updated:\n${diff}`
+      const next: string = JSON.stringify(saved.todos)
+      const content: string =
+        `${message}\n\nNext \`previous\` (the new \`todos\` array, unchanged):\n${next}`
       return {
         output: snapshot,
-        content: `${message}\n\n${JSON.stringify(snapshot)}`,
+        content,
         metadata: { todos: saved.todos, path: saved.path },
       }
     })
@@ -256,7 +265,7 @@ export const registerWithConfig = (
           Effect.map(
             (snapshot): Tool.Result<typeof Snapshot> => ({
               output: snapshot,
-              content: JSON.stringify(snapshot),
+              content: JSON.stringify(snapshot.todos),
             }),
           ),
           Effect.mapError(toolError),

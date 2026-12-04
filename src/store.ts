@@ -47,6 +47,59 @@ const sameTodos = (left: readonly Todo[], right: readonly Todo[]): boolean => {
   return true
 }
 
+// Must mirror the fields compared by `sameTodos`; keep both in sync.
+const COMPARED_FIELDS = ["content", "status", "priority"] as const
+
+const quote = (value: string): string => {
+  const text: string = value.length > 80 ? `${value.slice(0, 80)}…` : value
+  return JSON.stringify(text)
+}
+
+const firstDifference = (expected: readonly Todo[], stored: readonly Todo[]): string => {
+  if (expected.length !== stored.length) {
+    const storedCount: string = stored.length === 1 ? "item" : "items"
+    return `The stored list has ${stored.length} ${storedCount}; you sent ${expected.length}.`
+  }
+  for (let index = 0; index < expected.length; index += 1) {
+    const current: Todo | undefined = stored[index]
+    const received: Todo | undefined = expected[index]
+    if (current === undefined || received === undefined) break
+    for (const field of COMPARED_FIELDS) {
+      if (current[field] !== received[field]) {
+        return `Item ${index + 1} \`${field}\` differs: stored ${quote(current[field])}, received ${
+          quote(received[field])
+        }.`
+      }
+    }
+  }
+  // Defensive bell: unreachable while COMPARED_FIELDS mirrors sameTodos.
+  return "The items differ."
+}
+
+// Precedence: empty previous -> new-as-previous -> stale previous -> first difference.
+const conflictMessage = (
+  expected: readonly Todo[],
+  stored: readonly Todo[],
+  todos: readonly Todo[],
+): string => {
+  const base: string =
+    "The stored todo list does not match the `previous` list you sent; nothing was written."
+  const remedy: string =
+    "Call todoread and pass its `todos` array unchanged as `previous`; do not retype, reorder, drop, or edit items."
+  const untouched: string = "The todo file was not modified."
+  if (expected.length === 0 && stored.length > 0) {
+    const storedCount: string = stored.length === 1 ? "item" : "items"
+    return `${base} You sent an empty \`previous\` list, but the stored list has ${stored.length} ${storedCount}. ${remedy} ${untouched}`
+  }
+  if (sameTodos(expected, todos)) {
+    return `${base} Your \`previous\` equals the new \`todos\` list; \`previous\` must be the OLD list from your most recent \`todoread\` or \`todowrite\` result. ${remedy} ${untouched}`
+  }
+  if (sameTodos(todos, stored)) {
+    return `${base} The new \`todos\` you sent are already stored, so your \`previous\` is stale — an earlier write may have succeeded. ${remedy} ${untouched}`
+  }
+  return `${base} ${firstDifference(expected, stored)} ${remedy} ${untouched}`
+}
+
 const io = <A>(message: string, run: () => Promise<A>): Effect.Effect<A, TodoError> =>
   Effect.tryPromise({
     try: run,
@@ -193,14 +246,11 @@ export const makeTodoStoreWithLimit = (maxInProgress: number): Effect.Effect<Tod
             yield* ensureDirectory(session)
             const previous: LoadedDocument = yield* load(path)
             if (expected !== undefined && !sameTodos(expected, previous.todos)) {
-              // Contrasting counts catch the "appended to `previous`" failure.
-              // A recount of the same length is not detectable here, so the
-              // remedy must still demand a verbatim copy.
-              const stored: number = previous.todos.length
-              const noun: string = stored === 1 ? "item" : "items"
+              // Value equality is all that can be checked: an identical retype
+              // passes. A differing same-length list is reported by its first
+              // differing item so a stale or edited copy is recoverable.
               return yield* new TodoError({
-                message:
-                  `The stored todo list does not match the \`previous\` list you sent (stored ${stored} ${noun}, received ${expected.length}). Call todoread, then retry todowrite with its \`todos\` array unchanged as \`previous\`; do not retype or edit it.`,
+                message: conflictMessage(expected, previous.todos, todos),
               })
             }
             if (previous.exists && sameTodos(todos, previous.todos)) {

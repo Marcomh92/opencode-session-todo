@@ -347,10 +347,13 @@ const contractRules: ReadonlyArray<string> = [
   ruleReconcileBeforeFinal,
 ]
 
-const snapshotOf = (result: Tool.Result): Snapshot => {
+const snapshotOf = (result: Tool.Result): Snapshot =>
+  Schema.decodeUnknownSync(Snapshot)(result.output)
+
+const todosOf = (result: Tool.Result): Todos => {
   const content: string | ReadonlyArray<Tool.Content> | undefined = result.content
   if (typeof content !== "string") throw new Error("Expected text tool result content")
-  return Schema.decodeUnknownSync(Snapshot)(JSON.parse(content))
+  return Schema.decodeUnknownSync(Todos)(JSON.parse(content))
 }
 
 const writeOutcome = (
@@ -418,16 +421,17 @@ test("register installs native todo tools plus codemode aliases under the todo n
   expect(host.namespaces[0]?.name).toBe("todo")
   expect(host.namespaces[0]?.description).toContain("one execute call per update")
   expect(host.namespaces[0]?.description).toContain(
-    "pass `previous` as the exact `todos` array from the latest read or write",
+    "pass `previous` as the `todos` array from the latest read or write",
   )
+  expect(host.namespaces[0]?.description).toContain("(the whole result is also accepted)")
   expect(host.namespaces[0]?.description).toContain(
     "read only when the saved list is unknown or a write reports a conflict",
   )
   expect(aliasWrite.description).toBe(
-    "Replace this session’s TODO list. `previous` must be the exact `todos` array from the latest read or write result — never retyped or edited.",
+    "Replace this session’s TODO list. `previous` must be the `todos` array from the latest read or write result — the whole result is also accepted; never retype or edit it.",
   )
   expect(aliasRead.description).toBe(
-    "Read this session’s saved TODO list and storage path. The returned `todos` array is the exact value the next write must pass as `previous`.",
+    "Read this session’s saved TODO list. The returned `todos` array is exactly the value the next write must pass as `previous`.",
   )
 })
 
@@ -444,11 +448,17 @@ test("todowrite input schema exposes the previous contract and requires both lis
   const schema: { readonly properties?: unknown; readonly required?: unknown } =
     Schema.toJsonSchemaDocument(input).schema
   const properties = schema.properties as Record<string, { readonly description?: string }>
-  expect(properties.previous?.description).toContain("Exact copy of the `todos` array")
-  expect(properties.previous?.description).toContain("genuinely empty")
-  expect(properties.previous?.description).toContain("call `todoread` first")
-  expect(properties.todos?.description).toContain("complete new list")
+  expect(properties.previous?.description).toContain("The OLD todo list")
+  expect(properties.previous?.description).toContain("pass its `todos` array unchanged")
+  expect(properties.previous?.description).toContain(
+    "The whole `{ path, todos }` result is also accepted",
+  )
+  expect(properties.previous?.description).toContain("Never pass the new `todos` list")
+  expect(properties.previous?.description).toContain("a summary, or a re-typed copy")
+  expect(properties.previous?.description).toContain("a new session's list is empty")
+  expect(properties.todos?.description).toContain("complete NEW list")
   expect(properties.todos?.description).toContain("Not a delta")
+  expect(properties.todos?.description).toContain("{ content, status, priority }")
   const required = schema.required as ReadonlyArray<string>
   expect(required).toContain("previous")
   expect(required).toContain("todos")
@@ -482,7 +492,8 @@ test("todowrite persists exact bytes and todoread returns the same list and path
     }),
   )
   const written: Tool.Result = expectSuccess(outcome.write)
-  const read: Snapshot = snapshotOf(expectSuccess(outcome.read))
+  const readResult: Tool.Result = expectSuccess(outcome.read)
+  const read: Snapshot = snapshotOf(readResult)
   const path: string = join(directory, ".agents", "sessions", "ses_tools", "todo.txt")
   const stored: Snapshot = Schema.decodeUnknownSync(Snapshot)(written.output)
   expect(stored.path).toBe(path)
@@ -492,6 +503,8 @@ test("todowrite persists exact bytes and todoread returns the same list and path
   )
   expect(read.path).toBe(path)
   expect(read.todos).toEqual(todos)
+  expect(todosOf(readResult)).toEqual(todos)
+  expect(readResult.content).toBe(JSON.stringify(todos))
   expect(await readFile(path, "utf8")).toBe(
     "(A) Ship +plugin @opencode status:in_progress\n(B) Read docs\n",
   )
@@ -507,7 +520,7 @@ test("todowrite persists exact bytes and todoread returns the same list and path
   ])
 })
 
-test("codemode aliases read and write the same structured snapshot as native tools", async (): Promise<void> => {
+test("codemode aliases read and write the same snapshot output as native tools, with bare-array content", async (): Promise<void> => {
   const directory: string = await temporary()
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
@@ -548,7 +561,11 @@ test("codemode aliases read and write the same structured snapshot as native too
   const aliasSnapshot: Tool.Result = expectSuccess(outcome.aliasRead)
   expect(Schema.decodeUnknownSync(Snapshot)(aliasSnapshot.output)).toEqual({ path, todos })
   expect(snapshotOf(aliasSnapshot)).toEqual({ path, todos })
-  expect(snapshotOf(expectSuccess(outcome.nativeRead))).toEqual({ path, todos })
+  expect(todosOf(aliasSnapshot)).toEqual(todos)
+  expect(aliasSnapshot.content).toBe(JSON.stringify(todos))
+  const nativeSnapshot: Tool.Result = expectSuccess(outcome.nativeRead)
+  expect(snapshotOf(nativeSnapshot)).toEqual({ path, todos })
+  expect(todosOf(nativeSnapshot)).toEqual(todos)
   expect(await readFile(path, "utf8")).toBe(
     "(A) Alias write status:in_progress\n(B) Native read\n",
   )
@@ -619,10 +636,13 @@ test("codemode alias todowrite enforces the same permissions and conflicts as na
   )
   const failure: Tool.Error = expectToolError(stale)
   expect(failure.message).toContain("does not match the `previous` list")
-  expect(failure.message).toContain("(stored 1 item, received 0)")
   expect(failure.message).toContain(
-    "retry todowrite with its `todos` array unchanged as `previous`",
+    "You sent an empty `previous` list, but the stored list has 1 item.",
   )
+  expect(failure.message).toContain(
+    "Call todoread and pass its `todos` array unchanged as `previous`",
+  )
+  expect(failure.message).toContain("The todo file was not modified.")
   expect(failure.message).toContain("todoread")
   expect(await readFile(path, "utf8")).toBe("(A) Alpha\n")
   expect(host.events).toHaveLength(1)
@@ -761,7 +781,7 @@ test("updated notifications show only the new versions of changed and added task
   ])
 })
 
-test("todowrite content appends the full saved snapshot for changed and unchanged writes", async (): Promise<void> => {
+test("todowrite content carries the Next previous array for changed and unchanged writes", async (): Promise<void> => {
   const directory: string = await temporary()
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
@@ -775,7 +795,8 @@ test("todowrite content appends the full saved snapshot for changed and unchange
     { content: "Alpha", status: "in_progress", priority: "high" },
     { content: "Beta", status: "pending", priority: "medium" },
   ])
-  const snapshot: string = JSON.stringify({ path, todos: changed })
+  const next: string = JSON.stringify(changed)
+  const label: string = "Next `previous` (the new `todos` array, unchanged):"
   const first: ToolOutcome = await runPluginWithConfig(
     host,
     pinnedConfig,
@@ -792,17 +813,142 @@ test("todowrite content appends the full saved snapshot for changed and unchange
     writeOutcome(host, session, agent, changed, changed),
   )
   expectSuccess(first)
-  expect(expectSuccess(second).content).toBe(
-    "Todo list updated:\n- [pending|high] Alpha\n+ [in_progress|high] Alpha\n\n" + snapshot,
+  const changedResult: Tool.Result = expectSuccess(second)
+  expect(changedResult.content).toBe(
+    "Todo list updated:\n- [pending|high] Alpha\n+ [in_progress|high] Alpha\n\n"
+      + `${label}\n${next}`,
   )
-  expect(expectSuccess(unchanged).content).toBe("Todo list unchanged.\n\n" + snapshot)
+  expect(snapshotOf(changedResult)).toEqual({ path, todos: changed })
+  const unchangedResult: Tool.Result = expectSuccess(unchanged)
+  expect(unchangedResult.content).toBe(`Todo list unchanged.\n\n${label}\n${next}`)
+  expect(snapshotOf(unchangedResult)).toEqual({ path, todos: changed })
 })
 
-test("todowrite fails on an unexpected stored list, reports stored/received counts, and instructs a fresh read", async (): Promise<void> => {
+test("a todoread content string feeds the next todowrite previous verbatim", async (): Promise<void> => {
   const directory: string = await temporary()
   const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
   const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
   const host: TodoHost = sessionHost(directory, session, agent)
+  const path: string = join(directory, ".agents", "sessions", "ses_tools", "todo.txt")
+  const initial: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Alpha", status: "pending", priority: "high" },
+  ])
+  const context: Tool.Context = toolContext(session.id, agent.id)
+  const outcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    Effect.gen(function*(): Effect.fn.Return<
+      { readonly read: ToolOutcome; readonly write: ToolOutcome },
+      never
+    > {
+      expectSuccess(yield* writeOutcome(host, session, agent, [], initial))
+      const read: ToolOutcome = yield* callTool(host, "todoread", {}, context)
+      const content: string | ReadonlyArray<Tool.Content> | undefined = expectSuccess(read).content
+      if (typeof content !== "string") throw new Error("Expected text todoread content")
+      const copied: unknown = JSON.parse(content)
+      const write: ToolOutcome = yield* callTool(
+        host,
+        "todowrite",
+        {
+          previous: copied,
+          todos: [
+            { content: "Alpha", status: "in_progress", priority: "high" },
+            { content: "Beta", status: "pending", priority: "medium" },
+          ],
+        },
+        context,
+      )
+      return { read, write }
+    }),
+  )
+  const readResult: Tool.Result = expectSuccess(outcome.read)
+  expect(readResult.content).toBe(JSON.stringify(initial))
+  expect(snapshotOf(readResult)).toEqual({ path, todos: initial })
+  const written: Tool.Result = expectSuccess(outcome.write)
+  const advanced: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Alpha", status: "in_progress", priority: "high" },
+    { content: "Beta", status: "pending", priority: "medium" },
+  ])
+  expect(snapshotOf(written).todos).toEqual(advanced)
+  expect(await readFile(path, "utf8")).toBe("(A) Alpha status:in_progress\n(B) Beta\n")
+  expect(host.events).toHaveLength(2)
+})
+
+test("todowrite previous accepts a bare todos wrapper and the whole read result", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
+  const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const path: string = join(directory, ".agents", "sessions", "ses_tools", "todo.txt")
+  const alpha: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Alpha", status: "pending", priority: "high" },
+  ])
+  const beta: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Alpha", status: "in_progress", priority: "high" },
+    { content: "Beta", status: "pending", priority: "medium" },
+  ])
+  const done: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Alpha", status: "completed", priority: "high" },
+    { content: "Beta", status: "pending", priority: "medium" },
+  ])
+  const context: Tool.Context = toolContext(session.id, agent.id)
+  await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    Effect.gen(function*(): Effect.fn.Return<void> {
+      expectSuccess(yield* writeOutcome(host, session, agent, [], alpha))
+      const wrapped: ToolOutcome = yield* callTool(
+        host,
+        "todowrite",
+        { previous: { todos: alpha }, todos: beta },
+        context,
+      )
+      expect(snapshotOf(expectSuccess(wrapped)).todos).toEqual(beta)
+      const read: Tool.Result = expectSuccess(
+        yield* callTool(host, "todoread", {}, context),
+      )
+      const whole: ToolOutcome = yield* callTool(
+        host,
+        "todowrite",
+        { previous: snapshotOf(read), todos: done },
+        context,
+      )
+      expect(snapshotOf(expectSuccess(whole)).todos).toEqual(done)
+    }),
+  )
+  expect(await readFile(path, "utf8")).toBe("x Alpha pri:A\n(B) Beta\n")
+  expect(host.events).toHaveLength(3)
+})
+
+test("todowrite conflicts name the mismatch branch, demand a fresh read, and leave the file untouched", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
+  const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const path: string = join(directory, ".agents", "sessions", "ses_tools", "todo.txt")
+  const pinned: string =
+    "The stored todo list does not match the `previous` list you sent; nothing was written."
+  const remedy: string =
+    "Call todoread and pass its `todos` array unchanged as `previous`; do not retype, reorder, drop, or edit items."
+  const untouched: string = "The todo file was not modified."
+  const expectConflict = async (
+    previous: unknown,
+    todos: unknown,
+    branch: string,
+    storedText: string,
+  ): Promise<void> => {
+    const outcome: ToolOutcome = await runPluginWithConfig(
+      host,
+      pinnedConfig,
+      writeOutcome(host, session, agent, previous, todos),
+    )
+    const failure: Tool.Error = expectToolError(outcome)
+    expect(failure.message, branch).toContain(pinned)
+    expect(failure.message, branch).toContain(branch)
+    expect(failure.message, branch).toContain(remedy)
+    expect(failure.message, branch).toContain(untouched)
+    expect(await readFile(path, "utf8"), branch).toBe(storedText)
+  }
   const first: ToolOutcome = await runPluginWithConfig(
     host,
     pinnedConfig,
@@ -811,56 +957,24 @@ test("todowrite fails on an unexpected stored list, reports stored/received coun
     ]),
   )
   expectSuccess(first)
-  const stale: ToolOutcome = await runPluginWithConfig(
-    host,
-    pinnedConfig,
-    writeOutcome(host, session, agent, [], [
-      { content: "Beta", status: "pending", priority: "medium" },
-    ]),
+  await expectConflict(
+    [],
+    [{ content: "Beta", status: "pending", priority: "medium" }],
+    "You sent an empty `previous` list, but the stored list has 1 item.",
+    "(A) Alpha\n",
   )
-  const failure: Tool.Error = expectToolError(stale)
-  expect(failure.message).toContain("does not match the `previous` list")
-  expect(failure.message).toContain("(stored 1 item, received 0)")
-  expect(failure.message).toContain(
-    "retry todowrite with its `todos` array unchanged as `previous`",
+  await expectConflict(
+    [{ content: "Beta", status: "pending", priority: "medium" }],
+    [{ content: "Beta", status: "pending", priority: "medium" }],
+    "Your `previous` equals the new `todos` list; `previous` must be the OLD list",
+    "(A) Alpha\n",
   )
-  expect(failure.message).toContain("todoread")
-  const path: string = join(directory, ".agents", "sessions", "ses_tools", "todo.txt")
-  expect(await readFile(path, "utf8")).toBe("(A) Alpha\n")
-  expect(host.events).toHaveLength(1)
-  const retyped: ToolOutcome = await runPluginWithConfig(
-    host,
-    pinnedConfig,
-    writeOutcome(
-      host,
-      session,
-      agent,
-      [{ content: "Beta", status: "pending", priority: "medium" }],
-      [{ content: "Gamma", status: "pending", priority: "low" }],
-    ),
+  await expectConflict(
+    [{ content: "Beta", status: "pending", priority: "medium" }],
+    [{ content: "Gamma", status: "pending", priority: "low" }],
+    "Item 1 `content` differs: stored \"Alpha\", received \"Beta\".",
+    "(A) Alpha\n",
   )
-  const retypedFailure: Tool.Error = expectToolError(retyped)
-  expect(retypedFailure.message).toContain("does not match the `previous` list")
-  expect(retypedFailure.message).toContain("(stored 1 item, received 1)")
-  expect(retypedFailure.message).toContain(
-    "retry todowrite with its `todos` array unchanged as `previous`",
-  )
-  expect(await readFile(path, "utf8")).toBe("(A) Alpha\n")
-  expect(host.events).toHaveLength(1)
-  const recovered: ToolOutcome = await runPluginWithConfig(
-    host,
-    pinnedConfig,
-    writeOutcome(
-      host,
-      session,
-      agent,
-      [{ content: "Alpha", status: "pending", priority: "high" }],
-      [{ content: "Alpha", status: "in_progress", priority: "high" }],
-    ),
-  )
-  expectSuccess(recovered)
-  expect(await readFile(path, "utf8")).toBe("(A) Alpha status:in_progress\n")
-  expect(host.events).toHaveLength(2)
   const grown: ToolOutcome = await runPluginWithConfig(
     host,
     pinnedConfig,
@@ -868,7 +982,7 @@ test("todowrite fails on an unexpected stored list, reports stored/received coun
       host,
       session,
       agent,
-      [{ content: "Alpha", status: "in_progress", priority: "high" }],
+      [{ content: "Alpha", status: "pending", priority: "high" }],
       [
         { content: "Alpha", status: "in_progress", priority: "high" },
         { content: "Beta", status: "pending", priority: "medium" },
@@ -876,20 +990,91 @@ test("todowrite fails on an unexpected stored list, reports stored/received coun
     ),
   )
   expectSuccess(grown)
-  const stalePlural: ToolOutcome = await runPluginWithConfig(
+  await expectConflict(
+    [{ content: "Gamma", status: "pending", priority: "low" }],
+    [{ content: "Delta", status: "pending", priority: "low" }],
+    "The stored list has 2 items; you sent 1.",
+    "(A) Alpha status:in_progress\n(B) Beta\n",
+  )
+  await expectConflict(
+    [
+      { content: "Beta", status: "pending", priority: "medium" },
+      { content: "Alpha", status: "in_progress", priority: "high" },
+    ],
+    [
+      { content: "Alpha", status: "completed", priority: "high" },
+      { content: "Beta", status: "pending", priority: "medium" },
+    ],
+    "Item 1 `content` differs: stored \"Alpha\", received \"Beta\".",
+    "(A) Alpha status:in_progress\n(B) Beta\n",
+  )
+  await expectConflict(
+    [
+      { content: "Alpha", status: "in_progress", priority: "high" },
+      { content: "Beta", status: "completed", priority: "medium" },
+    ],
+    [
+      { content: "Alpha", status: "completed", priority: "high" },
+      { content: "Beta", status: "completed", priority: "medium" },
+    ],
+    "Item 2 `status` differs: stored \"pending\", received \"completed\".",
+    "(A) Alpha status:in_progress\n(B) Beta\n",
+  )
+  await expectConflict(
+    [
+      { content: "Alpha", status: "in_progress", priority: "low" },
+      { content: "Beta", status: "pending", priority: "medium" },
+    ],
+    [
+      { content: "Alpha", status: "completed", priority: "high" },
+      { content: "Beta", status: "pending", priority: "medium" },
+    ],
+    "Item 1 `priority` differs: stored \"high\", received \"low\".",
+    "(A) Alpha status:in_progress\n(B) Beta\n",
+  )
+  await expectConflict(
+    [
+      { content: "Gamma", status: "pending", priority: "high" },
+      { content: "Delta", status: "pending", priority: "medium" },
+      { content: "Epsilon", status: "pending", priority: "low" },
+    ],
+    [{ content: "Zeta", status: "pending", priority: "low" }],
+    "The stored list has 2 items; you sent 3.",
+    "(A) Alpha status:in_progress\n(B) Beta\n",
+  )
+  await expectConflict(
+    [],
+    [{ content: "Gamma", status: "pending", priority: "low" }],
+    "You sent an empty `previous` list, but the stored list has 2 items.",
+    "(A) Alpha status:in_progress\n(B) Beta\n",
+  )
+  await expectConflict(
+    [{ content: "Alpha", status: "pending", priority: "high" }],
+    [
+      { content: "Alpha", status: "in_progress", priority: "high" },
+      { content: "Beta", status: "pending", priority: "medium" },
+    ],
+    "The new `todos` you sent are already stored, so your `previous` is stale",
+    "(A) Alpha status:in_progress\n(B) Beta\n",
+  )
+  const read: ToolOutcome = await runPluginWithConfig(
     host,
     pinnedConfig,
-    writeOutcome(host, session, agent, [], [
-      { content: "Gamma", status: "pending", priority: "low" },
+    Effect.gen(function*(): Effect.fn.Return<ToolOutcome, never> {
+      return yield* callTool(host, "todoread", {}, toolContext(session.id, agent.id))
+    }),
+  )
+  const fresh: Todos = snapshotOf(expectSuccess(read)).todos
+  const recovered: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    writeOutcome(host, session, agent, fresh, [
+      { content: "Alpha", status: "in_progress", priority: "high" },
+      { content: "Beta", status: "completed", priority: "medium" },
     ]),
   )
-  const pluralFailure: Tool.Error = expectToolError(stalePlural)
-  expect(pluralFailure.message).toContain("does not match the `previous` list")
-  expect(pluralFailure.message).toContain("(stored 2 items, received 0)")
-  expect(pluralFailure.message).toContain(
-    "retry todowrite with its `todos` array unchanged as `previous`",
-  )
-  expect(await readFile(path, "utf8")).toBe("(A) Alpha status:in_progress\n(B) Beta\n")
+  expectSuccess(recovered)
+  expect(await readFile(path, "utf8")).toBe("(A) Alpha status:in_progress\nx Beta pri:B\n")
   expect(host.events).toHaveLength(3)
 })
 
@@ -1170,19 +1355,21 @@ test("todo prompts reuse saved lists and reserve reads for unknown state or conf
 
 Replace this session’s TODO list. \`todos\` is the complete new list — every task you want to keep plus your changes, never a delta.
 
+Call shape: \`todowrite({ previous: <OLD todos array>, todos: <NEW todos array> })\`. \`previous\` is the OLD list; \`todos\` is the NEW list. Never swap them.
+
 \`previous\` is a safety check, not a formality: it stops a stale update from silently dropping tasks you have forgotten about. When you no longer hold the list verbatim, reading it first refreshes your memory and may resurface work you still have to do.
 
-- You MUST pass as \`previous\` an exact copy of the \`todos\` array from your most recent \`todoread\` or \`todowrite\` result: same items, same order, same statuses, same priorities. Pass it verbatim — never retype, edit, drop, add, or recount it from memory or from a summary.
-- You MUST pass \`[]\` only when the stored list is genuinely empty (always the case for a session that has not written one yet), never as a guess or a default.
+- You MUST pass as \`previous\` the \`todos\` array from your most recent \`todoread\` or \`todowrite\` result: same items, same order, same statuses, same priorities. Copy it unchanged — never retype, edit, drop, add, reorder, or recount it from memory or from a summary. The whole \`{ path, todos }\` result is also accepted.
+- You MUST pass \`[]\` only when the stored list is genuinely empty (a new session's list is empty), never as a guess or a default.
 - If you do not hold that array verbatim (after compaction, or only a summary) and do not know the stored list is empty, you MUST call \`todoread\` first and pass its \`todos\` array unchanged as \`previous\`.
 - On conflict, you MUST call \`todoread\` and retry with its \`todos\` array unchanged as \`previous\`; never patch a remembered list.`
   const readRules: string = `### \`todoread\`
 
-Read this session’s saved TODO list and storage path. The returned \`todos\` array is the exact value the next \`todowrite\` must pass as \`previous\`.
+Read this session’s saved TODO list. The returned \`todos\` array is exactly the value the next \`todowrite\` must pass as \`previous\`.
 
 - You MUST call \`todoread\` after the session was compressed or compacted, before acting on or updating the list again; the saved list may no longer be in context.
 - You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict; reuse the last returned list in all other cases.
-- When you read, copy the returned \`todos\` array into \`previous\` verbatim — never retype or edit it.`
+- When you read, copy the returned array into \`previous\` unchanged — never retype, reorder, or edit it.`
   const writeDescription: string = requireTool(host, "todowrite").description
   const readDescription: string = requireTool(host, "todoread").description
   expect(writeDescription).toStartWith(`${writeRules}\n\n`)

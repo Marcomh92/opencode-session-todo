@@ -2,20 +2,22 @@ export const TodoWriteInstructions: string = `### \`todowrite\`
 
 Replace this session’s TODO list. \`todos\` is the complete new list — every task you want to keep plus your changes, never a delta.
 
+Call shape: \`todowrite({ previous: <OLD todos array>, todos: <NEW todos array> })\`. \`previous\` is the OLD list; \`todos\` is the NEW list. Never swap them.
+
 \`previous\` is a safety check, not a formality: it stops a stale update from silently dropping tasks you have forgotten about. When you no longer hold the list verbatim, reading it first refreshes your memory and may resurface work you still have to do.
 
-- You MUST pass as \`previous\` an exact copy of the \`todos\` array from your most recent \`todoread\` or \`todowrite\` result: same items, same order, same statuses, same priorities. Pass it verbatim — never retype, edit, drop, add, or recount it from memory or from a summary.
-- You MUST pass \`[]\` only when the stored list is genuinely empty (always the case for a session that has not written one yet), never as a guess or a default.
+- You MUST pass as \`previous\` the \`todos\` array from your most recent \`todoread\` or \`todowrite\` result: same items, same order, same statuses, same priorities. Copy it unchanged — never retype, edit, drop, add, reorder, or recount it from memory or from a summary. The whole \`{ path, todos }\` result is also accepted.
+- You MUST pass \`[]\` only when the stored list is genuinely empty (a new session's list is empty), never as a guess or a default.
 - If you do not hold that array verbatim (after compaction, or only a summary) and do not know the stored list is empty, you MUST call \`todoread\` first and pass its \`todos\` array unchanged as \`previous\`.
 - On conflict, you MUST call \`todoread\` and retry with its \`todos\` array unchanged as \`previous\`; never patch a remembered list.`
 
 export const TodoReadInstructions: string = `### \`todoread\`
 
-Read this session’s saved TODO list and storage path. The returned \`todos\` array is the exact value the next \`todowrite\` must pass as \`previous\`.
+Read this session’s saved TODO list. The returned \`todos\` array is exactly the value the next \`todowrite\` must pass as \`previous\`.
 
 - You MUST call \`todoread\` after the session was compressed or compacted, before acting on or updating the list again; the saved list may no longer be in context.
 - You SHOULD use \`todoread\` only when the saved list is unknown or \`todowrite\` reports a conflict; reuse the last returned list in all other cases.
-- When you read, copy the returned \`todos\` array into \`previous\` verbatim — never retype or edit it.`
+- When you read, copy the returned array into \`previous\` unchanged — never retype, reorder, or edit it.`
 
 const AtMostOneInProgress: string = "You MUST keep at most one task in_progress."
 
@@ -55,13 +57,13 @@ return await tools.todo.write({
 \`\`\``
 
 export const TodoWriteAliasDescription: string =
-  "Replace this session’s TODO list. `previous` must be the exact `todos` array from the latest read or write result — never retyped or edited."
+  "Replace this session’s TODO list. `previous` must be the `todos` array from the latest read or write result — the whole result is also accepted; never retype or edit it."
 
 export const TodoReadAliasDescription: string =
-  "Read this session’s saved TODO list and storage path. The returned `todos` array is the exact value the next write must pass as `previous`."
+  "Read this session’s saved TODO list. The returned `todos` array is exactly the value the next write must pass as `previous`."
 
 export const TodoNamespaceDescription: string =
-  "Session TODO list tools. Prefer one execute call per update: pass `previous` as the exact `todos` array from the latest read or write; read only when the saved list is unknown or a write reports a conflict."
+  "Session TODO list tools. Prefer one execute call per update: pass `previous` as the `todos` array from the latest read or write (the whole result is also accepted); read only when the saved list is unknown or a write reports a conflict."
 
 /**
  * Builds the lifecycle block for a configured number of concurrent
