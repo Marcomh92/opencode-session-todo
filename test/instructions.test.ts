@@ -36,20 +36,24 @@ test("todoLifecycleInstructions with limit 2 states the configured limit", (): v
   expect(todoLifecycleInstructions(2)).not.toContain("at most one task in_progress")
 })
 
-test("todoInstructions without codeMode joins write, read, and lifecycle blocks in order", (): void => {
-  expect(todoInstructions(false, 1)).toBe(
-    `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${TodoLifecycleInstructions}`,
-  )
+test("todoInstructions without codeMode joins write and read blocks in order", (): void => {
+  expect(todoInstructions(false)).toBe(`${TodoWriteInstructions}\n\n${TodoReadInstructions}`)
 })
 
 test("todoInstructions with codeMode appends the Code Mode block", (): void => {
-  expect(todoInstructions(true, 1)).toBe(
-    `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${TodoLifecycleInstructions}\n\n${TodoCodeModeInstructions}`,
+  expect(todoInstructions(true)).toBe(
+    `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${TodoCodeModeInstructions}`,
   )
 })
 
-test("todoInstructions without codeMode and unlimited limit carries the unlimited clause", (): void => {
-  const instructions: string = todoInstructions(false, 0)
-  expect(instructions).toContain("You MAY keep multiple tasks in_progress; there is no limit.")
-  expect(instructions).not.toContain(TodoCodeModeInstructions)
+test("todoInstructions carries no lifecycle block in either codeMode", (): void => {
+  const unlimitedClause = "You MAY keep multiple tasks in_progress; there is no limit."
+  const singleClause = "You MUST keep at most one task in_progress."
+  for (const codeMode of [false, true]) {
+    const instructions: string = todoInstructions(codeMode)
+    expect(instructions).not.toContain("### TODO lifecycle")
+    expect(instructions).not.toContain(singleClause)
+    expect(instructions).not.toContain(unlimitedClause)
+  }
+  expect(todoInstructions(false)).not.toContain(TodoCodeModeInstructions)
 })

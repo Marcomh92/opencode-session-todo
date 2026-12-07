@@ -17,7 +17,7 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { register, registerWithConfig, type TodoPluginContext } from "../index.ts"
 import { parseConfigText, type TodoConfig } from "../src/config.ts"
-import { todoInstructions } from "../src/instructions.ts"
+import { todoInstructions, todoLifecycleInstructions } from "../src/instructions.ts"
 import { Snapshot, Todos } from "../src/model.ts"
 
 const directories: Set<string> = new Set()
@@ -328,7 +328,7 @@ const bothTodoTools = (): SessionContext["tools"] => ({
 })
 
 const occurrences = (parts: ReadonlyArray<SystemPart>, text: string): number =>
-  parts.filter((part): boolean => part.text.includes(text)).length
+  parts.map((part): string => part.text).join("\n").split(text).length - 1
 
 const rulePreserveTasks: string =
   "You MUST preserve existing tasks, order, statuses, and priorities unless actual progress or the user's instructions require a change."
@@ -1295,7 +1295,7 @@ test.skipIf(process.platform !== "win32")(
   },
 )
 
-test("both todo tool descriptions carry the RFC 2119 lifecycle rules", async (): Promise<void> => {
+test("only the todowrite description carries the RFC 2119 lifecycle rules", async (): Promise<void> => {
   const directory: string = await temporary()
   const host: TodoHost = makeHost({
     directory,
@@ -1303,16 +1303,36 @@ test("both todo tool descriptions carry the RFC 2119 lifecycle rules", async ():
     agents: new Map<string, Agent.Info>(),
   })
   await runPluginWithConfig(host, pinnedConfig, Effect.void)
-  const descriptions: ReadonlyArray<readonly [string, string]> = [
-    ["todowrite", requireTool(host, "todowrite").description],
-    ["todoread", requireTool(host, "todoread").description],
-  ]
-  for (const [name, description] of descriptions) {
-    expect(description, name).toContain("MUST NOT")
-    for (const rule of contractRules) {
-      expect(description, `${name} missing: ${rule}`).toContain(rule)
-    }
+  const writeDescription: string = requireTool(host, "todowrite").description
+  const readDescription: string = requireTool(host, "todoread").description
+  expect(writeDescription).toContain("### TODO lifecycle")
+  expect(writeDescription).toContain("MUST NOT")
+  for (const rule of contractRules) {
+    expect(writeDescription, `todowrite missing: ${rule}`).toContain(rule)
+    expect(readDescription, `todoread must not carry: ${rule}`).not.toContain(rule)
   }
+  expect(readDescription).not.toContain("### TODO lifecycle")
+})
+
+test("the TODO lifecycle block appears exactly once across descriptions and injected instructions", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const host: TodoHost = makeHost({
+    directory,
+    sessions: new Map([["ses_hook", sessionInfo(directory, [], "ses_hook")]]),
+    agents: new Map<string, Agent.Info>(),
+  })
+  const event: SessionContext = sessionContext([], bothTodoTools())
+  await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
+  expect(event.system.length).toBeGreaterThan(0)
+  const injected: string = event.system.map((part): string => part.text).join("\n")
+  const count = (text: string): number => text.split("### TODO lifecycle").length - 1
+  expect(
+    [
+      count(requireTool(host, "todowrite").description),
+      count(requireTool(host, "todoread").description),
+      count(injected),
+    ],
+  ).toEqual([1, 0, 0])
 })
 
 test("todo prompts require multiple work items before starting a list", async (): Promise<void> => {
@@ -1324,25 +1344,20 @@ test("todo prompts require multiple work items before starting a list", async ()
   })
   const event: SessionContext = sessionContext([], bothTodoTools())
   await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
-  for (
-    const text of [
-      requireTool(host, "todowrite").description,
-      requireTool(host, "todoread").description,
-      event.system[0]?.text ?? "",
-    ]
-  ) {
-    expect(text).toContain(
-      "You MUST create a TODO list when you have more than one work item to track.",
-    )
-    expect(text).toContain(
-      "You MUST NOT create a TODO list for a straightforward question or a single work item.",
-    )
-    expect(text).toContain(
-      "You MUST NOT split a single work item into artificial steps just to justify a TODO list.",
-    )
-    expect(text).toContain(
-      "The following rules apply only when a TODO list is needed or already tracks unfinished work.",
-    )
+  expect(event.system).toHaveLength(1)
+  const lifecycleGates: ReadonlyArray<string> = [
+    "You MUST create a TODO list when you have more than one work item to track.",
+    "You MUST NOT create a TODO list for a straightforward question or a single work item.",
+    "You MUST NOT split a single work item into artificial steps just to justify a TODO list.",
+    "The following rules apply only when a TODO list is needed or already tracks unfinished work.",
+  ]
+  const writeDescription: string = requireTool(host, "todowrite").description
+  const readDescription: string = requireTool(host, "todoread").description
+  const injected: string = event.system[0]?.text ?? ""
+  for (const gate of lifecycleGates) {
+    expect(writeDescription, `todowrite missing: ${gate}`).toContain(gate)
+    expect(readDescription, `todoread must not carry: ${gate}`).not.toContain(gate)
+    expect(injected, `event.system must not carry: ${gate}`).not.toContain(gate)
   }
 })
 
@@ -1376,13 +1391,15 @@ Read this session’s saved TODO list. The returned \`todos\` array is exactly t
 - When you read, copy the returned array into \`previous\` unchanged — never retype, reorder, or edit it.`
   const writeDescription: string = requireTool(host, "todowrite").description
   const readDescription: string = requireTool(host, "todoread").description
-  expect(writeDescription).toStartWith(`${writeRules}\n\n`)
-  expect(readDescription).toStartWith(`${readRules}\n\n`)
+  expect(writeDescription).toBe(
+    `${writeRules}\n\n${todoLifecycleInstructions(pinnedConfig.maxInProgress)}`,
+  )
+  expect(readDescription).toBe(readRules)
   expect(writeDescription).not.toContain(readRules)
   expect(readDescription).not.toContain(writeRules)
   expect(event.system).toHaveLength(1)
   const injected: string = event.system[0]?.text ?? ""
-  expect(injected).toStartWith(`${writeRules}\n\n${readRules}\n\n`)
+  expect(injected).toBe(todoInstructions(pinnedConfig.codeMode))
 })
 
 test("injected todo instructions carry compact Code Mode guidance with a sequential example", async (): Promise<void> => {
@@ -1591,9 +1608,7 @@ test("context hook appends one instruction after existing system text when both 
   expect(base.text).toBe("existing system prompt")
   expect(event.system[1]?.type).toBe("text")
   const injected: string = event.system[1]?.text ?? ""
-  for (const rule of contractRules) {
-    expect(injected, `missing: ${rule}`).toContain(rule)
-  }
+  expect(injected).toBe(todoInstructions(pinnedConfig.codeMode))
 })
 
 test("context hook skips injection when todowrite or todoread is missing", async (): Promise<void> => {
@@ -1664,7 +1679,7 @@ test("repeated dispatch of the same event does not duplicate the instruction", a
     }),
   )
   expect(event.system).toHaveLength(2)
-  expect(occurrences(event.system, rulePreserveTasks)).toBe(1)
+  expect(occurrences(event.system, "### `todowrite`")).toBe(1)
 })
 
 test("a distinct new-turn event receives the instruction", async (): Promise<void> => {
@@ -1692,8 +1707,8 @@ test("a distinct new-turn event receives the instruction", async (): Promise<voi
   )
   expect(first.system).toHaveLength(2)
   expect(second.system).toHaveLength(2)
-  expect(occurrences(first.system, rulePreserveTasks)).toBe(1)
-  expect(occurrences(second.system, rulePreserveTasks)).toBe(1)
+  expect(occurrences(first.system, "### `todowrite`")).toBe(1)
+  expect(occurrences(second.system, "### `todowrite`")).toBe(1)
 })
 
 test("context hook registration is scoped and re-registration leaves one active hook", async (): Promise<void> => {
@@ -1740,7 +1755,7 @@ test("context hook registration is scoped and re-registration leaves one active 
   expect(secondCount).toBe(1)
   expect(host.activeContextHooks()).toBe(0)
   expect(second.system).toHaveLength(2)
-  expect(occurrences(second.system, rulePreserveTasks)).toBe(1)
+  expect(occurrences(second.system, "### `todowrite`")).toBe(1)
 })
 
 test("matrix: codeMode and maxInProgress select tools, aliases, instructions, and limits", async (): Promise<void> => {
@@ -1770,15 +1785,18 @@ test("matrix: codeMode and maxInProgress select tools, aliases, instructions, an
     await runPluginWithConfig(host, config, host.dispatchContext(event))
     expect(event.system, label).toHaveLength(1)
     const injected: string = event.system[0]?.text ?? ""
+    expect(injected, label).not.toContain("### TODO lifecycle")
+    const writeDescription: string = requireTool(host, "todowrite").description
     if (config.codeMode) {
       expect(injected, label).toContain("tools.todo.write")
     } else {
       expect(injected, label).not.toContain("tools.todo.write")
+      expect(injected, label).toBe(todoInstructions(false))
     }
     if (config.maxInProgress === 1) {
-      expect(injected, label).toContain("at most one task in_progress")
+      expect(writeDescription, label).toContain("at most one task in_progress")
     } else {
-      expect(injected, label).toContain("there is no limit")
+      expect(writeDescription, label).toContain("there is no limit")
     }
     const overLimit: ToolOutcome = await runPluginWithConfig(
       host,
@@ -1840,7 +1858,7 @@ test("register loads the live todo.config.json and matches its parsed values", a
   const event: SessionContext = sessionContext([], bothTodoTools())
   await runPlugin(host, host.dispatchContext(event))
   expect(event.system).toHaveLength(1)
-  expect(event.system[0]?.text).toBe(todoInstructions(live.codeMode, live.maxInProgress))
+  expect(event.system[0]?.text).toBe(todoInstructions(live.codeMode))
   const active: number = live.maxInProgress === 0 ? 2 : live.maxInProgress + 1
   const todos: unknown = Array.from(
     { length: active },
@@ -2331,7 +2349,7 @@ test("repeated due dispatches keep one instruction and one soft reminder", async
     }),
   )
   expect(event.system).toHaveLength(1)
-  expect(occurrences(event.system, rulePreserveTasks)).toBe(1)
+  expect(occurrences(event.system, "### `todowrite`")).toBe(1)
   expect(messages).toHaveLength(6)
   expect(nudgeReminders(messages)).toHaveLength(1)
   expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_5")

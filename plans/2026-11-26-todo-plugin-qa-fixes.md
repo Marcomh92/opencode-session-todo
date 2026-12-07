@@ -1,6 +1,6 @@
 # Plan: resolve QA findings for `todowrite` / `todoread`
 
-- Status: draft
+- Status: superseded (2026-12-06: the deferred lifecycle trim was executed — lifecycle now lives exactly once in the `todowrite` description; history below is preserved unchanged)
 - Date: 2026-11-26
 - Source: live QA of the plugin tools plus deep-architect review
 - Scope: production code, tests, and `AGENTS.md` in `opencode-session-todo`
@@ -172,6 +172,9 @@ Acceptance:
   user-configurable.
 - Do not reword `todoInstructions` / `todoLifecycleInstructions`, remove the
   lifecycle from tool descriptions or `event.system`, or change the limit-1 text.
+  (SUPERSEDED 2026-12-06: the lifecycle trim was executed — `todoInstructions`
+  now takes only `codeMode`, the lifecycle block lives exactly once in the
+  `todowrite` description, and the limit variants flow through that single copy.)
 - Do not make `created` / `completed` first-class on `Todo` / `Snapshot`. That is
   an L-sized, contract-breaking change touching `src/model.ts`, `rpc.ts`,
   `tui.tsx`, `src/todotxt.ts`, `src/store.ts`, `src/summary.ts` and

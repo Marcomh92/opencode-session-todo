@@ -101,7 +101,7 @@ export const registerWithConfig = (
   Effect.gen(function*(): Effect.fn.Return<void, unknown, Scope.Scope> {
     const store: TodoStore = yield* makeTodoStoreWithLimit(config.maxInProgress)
     const lifecycle: string = todoLifecycleInstructions(config.maxInProgress)
-    const instructions: string = todoInstructions(config.codeMode, config.maxInProgress)
+    const instructions: string = todoInstructions(config.codeMode)
     const nudge: NudgeConfig = { ...defaultNudge, ...config.nudge }
     const getSession = Effect.fnUntraced(function*(
       sessionID: Session.ID,
@@ -324,7 +324,7 @@ export const registerWithConfig = (
       })
       editor.add({
         name: "todoread",
-        description: `${TodoReadInstructions}\n\n${lifecycle}`,
+        description: TodoReadInstructions,
         input: ReadInput,
         output: Snapshot,
         options: { codemode: false, permission: "todowrite" },

@@ -70,8 +70,7 @@ export const TodoNamespaceDescription: string =
  * `in_progress` todos.
  *
  * A limit of `0` means unlimited. The limit-1 output is byte-identical to
- * {@link TodoLifecycleInstructions}, so existing prompts and the exact-string
- * dedupe stay stable.
+ * {@link TodoLifecycleInstructions}.
  */
 export const todoLifecycleInstructions = (maxInProgress: number): string => {
   if (maxInProgress === 1) return TodoLifecycleInstructions
@@ -84,14 +83,13 @@ export const todoLifecycleInstructions = (maxInProgress: number): string => {
 /**
  * Builds the instructions injected into the system prompt for root sessions.
  *
- * The Code Mode guidance is included only when `codeMode` is enabled, because
- * the `tools.todo.*` aliases it references are not registered otherwise.
- * `maxInProgress` selects the lifecycle clause: `1` reproduces the legacy block
- * verbatim, `0` means unlimited, and larger values state the configured limit.
+ * The lifecycle block lives exactly once in the `todowrite` tool description
+ * and is intentionally absent here to save tokens. The Code Mode guidance is
+ * included only when `codeMode` is enabled, because the `tools.todo.*`
+ * aliases it references are not registered otherwise.
  */
-export const todoInstructions = (codeMode: boolean, maxInProgress: number): string => {
-  const lifecycle: string = todoLifecycleInstructions(maxInProgress)
+export const todoInstructions = (codeMode: boolean): string => {
   return codeMode
-    ? `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${lifecycle}\n\n${TodoCodeModeInstructions}`
-    : `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${lifecycle}`
+    ? `${TodoWriteInstructions}\n\n${TodoReadInstructions}\n\n${TodoCodeModeInstructions}`
+    : `${TodoWriteInstructions}\n\n${TodoReadInstructions}`
 }
