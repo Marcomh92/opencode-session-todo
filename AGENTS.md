@@ -31,7 +31,7 @@ bun run check && bun run test && bun run format:check # == `make test`, the CI g
 
 - The suite is green under any valid `todo.config.json`: `test/plugin.test.ts` registers through `runPluginWithConfig(host, config, …)` with literal configs, so assertions are independent of the live file. One smoke test still exercises real `register` → `loadConfig` and derives expectations from the live file (missing file = documented defaults). The checked-in live values (`codeMode: false`, `maxInProgress: 0`, `nudgeEnabled: true`, `nudgeForce: "soft"`, `nudgeInterval: 5`) are intentional user config, never a requirement.
 - The TUI never reads `todo.txt`: it calls `rpc.read` and subscribes to `updated`, with a 2 s poll as fallback. Both paths must keep working. The RPC `read` path is deliberately ungated (panel read, not a model tool call).
-- Display formatting and projection live in `src/summary.ts` and `src/sidebar.ts` and are imported by `tui.tsx` — change them there, not in the TUI.
+- Display formatting lives in `src/model.ts` (`displayContent`: subtask indent, dash stripped) and `src/summary.ts`, projection in `src/sidebar.ts`; `tui.tsx` calls `displayContent` directly — change formatting there, not in the TUI.
 - `Snapshot` (`src/model.ts`) is shared by the server, the RPC schema, and the TUI; changing it is a three-file change (`model.ts`, `rpc.ts`, `tui.tsx`).
 
 ## Storage semantics (easy to break)

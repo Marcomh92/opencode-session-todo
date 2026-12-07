@@ -1,4 +1,4 @@
-import type { Todo, Todos } from "./model.ts"
+import { displayContent, type Todo, type Todos } from "./model.ts"
 
 export const todoSymbols: Readonly<Record<Todo["status"], string>> = {
   pending: "[ ]",
@@ -8,7 +8,7 @@ export const todoSymbols: Readonly<Record<Todo["status"], string>> = {
 }
 
 export const formatTodo = (todo: Todo): string =>
-  `${todoSymbols[todo.status]} ${todo.content} · ${todo.priority}`
+  `${todoSymbols[todo.status]} ${displayContent(todo)} · ${todo.priority}`
 
 const keyFor = (todo: Todo): string => `${todo.status}|${todo.priority}|${todo.content}`
 

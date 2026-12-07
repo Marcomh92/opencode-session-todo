@@ -1,7 +1,7 @@
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import type { NudgeForce } from "./config.ts"
-import type { Todos } from "./model.ts"
-import { formatTodo } from "./summary.ts"
+import type { Todo, Todos } from "./model.ts"
+import { todoSymbols } from "./summary.ts"
 
 // In-flight injections are plain `Message`-shaped objects, not instances of a
 // plugin-local `Message` schema class. The host normalizes request messages with
@@ -31,13 +31,22 @@ const neutralizeDelimiter = (line: string): string =>
   line.replaceAll(NUDGE_CLOSE, "</session-todo-nudge\u200B>")
 
 /**
+ * Renders one reminder line with raw content. The reminder is model-facing
+ * state, so subtasks keep their `"- "` prefix here (unlike the human-facing
+ * `formatTodo` in `src/summary.ts`).
+ */
+const rawLine = (todo: Todo): string =>
+  `- ${neutralizeDelimiter(`${todoSymbols[todo.status]} ${todo.content} · ${todo.priority}`)}`
+
+/**
  * Builds the model-facing reminder.
  *
  * The reminder is user-role content by design: a directive appended to an
  * assistant message reads as the model's own prior speech and is ignored. An
  * empty stored list still produces a reminder so the model knows a list may be
  * created. List lines use the same status symbols and priority suffix as the
- * sidebar summary.
+ * sidebar summary, but with raw content: the reminder is model-facing state
+ * and must not strip the `"- "` subtask prefix.
  */
 export const todoNudgeText = (todos: Todos): string => {
   const header: string = [
@@ -49,9 +58,7 @@ export const todoNudgeText = (todos: Todos): string => {
   if (todos.length === 0) {
     return `${header}\n\nNo TODO list has been created for this session. Create one with the \`todowrite\` tool if desired.\n${NUDGE_CLOSE}`
   }
-  const list: string = todos
-    .map((todo): string => `- ${neutralizeDelimiter(formatTodo(todo))}`)
-    .join("\n")
+  const list: string = todos.map(rawLine).join("\n")
   return `${header}\n\nCurrent TODO list (stored order):\n${list}\n\nWhen you update it, pass the \`todos\` array from your most recent \`todoread\` or \`todowrite\` result unchanged as \`previous\` — same items, same order, same statuses, same priorities; the whole \`{ path, todos }\` result is also accepted. Never retype or summarize it; call \`todoread\` if you do not hold it verbatim.\n${NUDGE_CLOSE}`
 }
 

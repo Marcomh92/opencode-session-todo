@@ -87,3 +87,26 @@ test("lists too large for the search fall back to whole-list replacement", (): v
   expect(lines[count]).toBe("+ [pending|high] New 0")
   expect(lines[lines.length - 1]).toBe("+ [pending|high] New 1024")
 })
+
+test("a subtask renders indented without the dash prefix", (): void => {
+  expect(diffTodos(list([]), list([["- first subtask", "pending", "high"]]))).toBe(
+    "+ [pending|high]   first subtask",
+  )
+})
+
+test("a parent row stays byte-identical alongside a subtask", (): void => {
+  const previous: Todos = list([])
+  const next: Todos = list([
+    ["Parent workstream", "pending", "high"],
+    ["- first subtask", "pending", "high"],
+  ])
+  expect(diffTodos(previous, next)).toBe(
+    "+ [pending|high] Parent workstream\n+ [pending|high]   first subtask",
+  )
+})
+
+test("a removed subtask renders indented without the dash prefix", (): void => {
+  expect(diffTodos(list([["- first subtask", "pending", "high"]]), list([]))).toBe(
+    "- [pending|high]   first subtask",
+  )
+})

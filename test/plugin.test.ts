@@ -354,11 +354,14 @@ const contractRules: ReadonlyArray<string> = [
 const snapshotOf = (result: Tool.Result): Snapshot =>
   Schema.decodeUnknownSync(Snapshot)(result.output)
 
-const todosOf = (result: Tool.Result): Todos => {
+const textOf = (result: Tool.Result): string => {
   const content: string | ReadonlyArray<Tool.Content> | undefined = result.content
   if (typeof content !== "string") throw new Error("Expected text tool result content")
-  return Schema.decodeUnknownSync(Todos)(JSON.parse(content))
+  return content
 }
+
+const todosOf = (result: Tool.Result): Todos =>
+  Schema.decodeUnknownSync(Todos)(JSON.parse(textOf(result)))
 
 const writeOutcome = (
   host: TodoHost,
@@ -1287,8 +1290,18 @@ test("todowrite with one top-level in_progress plus in_progress subtasks succeed
     pinnedConfig,
     writeOutcome(host, session, agent, [], todos),
   )
-  const written: Todos = snapshotOf(expectSuccess(outcome)).todos
+  const result = expectSuccess(outcome)
+  const written: Todos = snapshotOf(result).todos
   expect(written).toEqual(Schema.decodeUnknownSync(Todos)(todos))
+  const content: string = textOf(result)
+  expect(content).toStartWith(
+    "Todo list updated:\n+ [in_progress|high] Parent workstream\n"
+      + "+ [in_progress|high]   first subtask\n+ [in_progress|medium]   second subtask\n\n",
+  )
+  const nextJson: string = content.slice(content.indexOf("Next `previous`"))
+  expect(nextJson).toContain("\"- first subtask\"")
+  expect(nextJson).toContain("\"- second subtask\"")
+  expect(nextJson).not.toContain("\"  first subtask\"")
   expect(
     await pathExists(join(directory, ".agents", "sessions", "ses_tools", "todo.txt")),
   ).toBe(true)

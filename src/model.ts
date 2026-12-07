@@ -32,6 +32,17 @@ export type Todos = typeof Todos.Type
 export const isSubtask = (todo: Todo): boolean => todo.content.startsWith("- ")
 
 /**
+ * Returns the human-facing text for a todo: subtasks render indented two
+ * spaces with the `"- "` prefix stripped, top-level todos render unchanged.
+ *
+ * Display-only: human-readable diff, summary, and TUI text render through it.
+ * Identity, storage, conflict checks, and the todos payloads keep the raw
+ * content.
+ */
+export const displayContent = (todo: Todo): string =>
+  isSubtask(todo) ? `  ${todo.content.slice(2)}` : todo.content
+
+/**
  * Counts the top-level todos currently marked `in_progress`.
  *
  * Subtasks (content starting with `"- "`) are exempt, so expanding a parent

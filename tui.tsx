@@ -15,7 +15,7 @@ import {
   Show,
 } from "solid-js"
 import { TodoRpc } from "./rpc.ts"
-import { type Snapshot, type Todo } from "./src/model.ts"
+import { displayContent, type Snapshot, type Todo } from "./src/model.ts"
 import { projectTodos, SidebarOptions, type TodoProjection } from "./src/sidebar.ts"
 import { formatTodo, todoSymbols } from "./src/summary.ts"
 
@@ -232,7 +232,7 @@ export default Plugin.define({
                   </text>
                   <box flexGrow={1} flexShrink={1} minWidth={0}>
                     <text fg={colorFor(todo.status, ctx.theme)} wrapMode="word">
-                      {todo.content}
+                      {displayContent(todo)}
                     </text>
                   </box>
                   <text fg={ctx.theme.text.muted} width={3} flexShrink={0}>

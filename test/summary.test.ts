@@ -216,3 +216,15 @@ test("content equal to status and priority words keeps rows distinct", (): void 
   ])
   expect(summarizeTodos(previous, next)).toBe("[ ] high · high")
 })
+
+test("a subtask renders indented without the dash prefix", (): void => {
+  expect(summarizeTodos(empty, list([["- first subtask", "pending", "high"]]))).toBe(
+    "[ ]   first subtask · high",
+  )
+})
+
+test("a changed subtask renders indented on its new row", (): void => {
+  const previous: Todos = list([["- first subtask", "pending", "high"]])
+  const next: Todos = list([["- first subtask", "completed", "high"]])
+  expect(summarizeTodos(previous, next)).toBe("[✓]   first subtask · high")
+})

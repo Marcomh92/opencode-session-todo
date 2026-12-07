@@ -14,7 +14,15 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { inProgressCount, isSubtask, type Snapshot, type Todo, type TodoError, Todos } from "../src/model.ts"
+import {
+  displayContent,
+  inProgressCount,
+  isSubtask,
+  type Snapshot,
+  type Todo,
+  type TodoError,
+  Todos,
+} from "../src/model.ts"
 import { makeTodoStore, makeTodoStoreWithLimit, SessionDirectory } from "../src/store.ts"
 import type { TodoStore, WriteResult } from "../src/store.ts"
 
@@ -85,6 +93,9 @@ const validTodos = (content: string): Todos =>
   Schema.decodeUnknownSync(Todos)([{ content, status: "pending", priority: "high" }])
 
 const emptyTodos: Todos = Schema.decodeUnknownSync(Todos)([])
+
+const todoOf = (content: string): Todo =>
+  Schema.decodeUnknownSync(Todos)([{ content, status: "pending", priority: "high" }])[0] as Todo
 
 const sessionDirectory = (directory: string, name: string): SessionDirectory =>
   Schema.decodeUnknownSync(SessionDirectory)({ directory, name })
@@ -395,13 +406,21 @@ test("a limit-2 store accepts two in_progress but rejects three", async (): Prom
 })
 
 test("isSubtask marks only dash-space-prefixed content", (): void => {
-  const todo = (content: string): Todo =>
-    Schema.decodeUnknownSync(Todos)([{ content, status: "pending", priority: "high" }])[0] as Todo
-  expect(isSubtask(todo("- first subtask"))).toBe(true)
-  expect(isSubtask(todo("- orphan line with no parent above it"))).toBe(true)
-  expect(isSubtask(todo("Parent workstream"))).toBe(false)
-  expect(isSubtask(todo("-no space after dash"))).toBe(false)
-  expect(isSubtask(todo("Task with - inside"))).toBe(false)
+  expect(isSubtask(todoOf("- first subtask"))).toBe(true)
+  expect(isSubtask(todoOf("- orphan line with no parent above it"))).toBe(true)
+  expect(isSubtask(todoOf("Parent workstream"))).toBe(false)
+  expect(isSubtask(todoOf("-no space after dash"))).toBe(false)
+  expect(isSubtask(todoOf("Task with - inside"))).toBe(false)
+})
+
+test("displayContent renders subtasks indented without the dash prefix", (): void => {
+  expect(displayContent(todoOf("- first subtask"))).toBe("  first subtask")
+  expect(displayContent(todoOf("Parent workstream"))).toBe("Parent workstream")
+  expect(displayContent(todoOf("-no space after dash"))).toBe("-no space after dash")
+  expect(displayContent(todoOf("Task with - inside"))).toBe("Task with - inside")
+  expect(displayContent(todoOf("- orphan"))).toBe("  orphan")
+  expect(displayContent(todoOf("-  nested"))).toBe("   nested")
+  expect(displayContent(todoOf("- - nested"))).toBe("  - nested")
 })
 
 test("inProgressCount ignores in_progress subtasks", (): void => {

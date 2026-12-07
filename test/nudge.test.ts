@@ -11,7 +11,6 @@ import {
   nudgeMessageId,
   todoNudgeText,
 } from "../src/nudge.ts"
-import { formatTodo } from "../src/summary.ts"
 
 type Messages = SessionContext["messages"]
 type RequestMessage = Messages[number]
@@ -96,8 +95,18 @@ test("todoNudgeText with an empty list names the missing list and the todowrite 
 })
 
 test("todoNudgeText with a full list renders stored order with the sidebar symbols", (): void => {
-  const text: string = todoNudgeText(sampleTodos)
-  const expected: ReadonlyArray<string> = sampleTodos.map((todo): string => `- ${formatTodo(todo)}`)
+  const todos: Todos = Schema.decodeUnknownSync(Todos)([
+    ...sampleTodos,
+    { content: "- first subtask", status: "pending", priority: "high" },
+  ])
+  const text: string = todoNudgeText(todos)
+  const expected: ReadonlyArray<string> = [
+    "- [ ] Alpha · high",
+    "- [•] Beta · medium",
+    "- [✓] Gamma · low",
+    "- [–] Delta · medium",
+    "- [ ] - first subtask · high",
+  ]
   expect(text).toContain("Current TODO list (stored order):")
   let from: number = -1
   for (const line of expected) {
@@ -105,10 +114,19 @@ test("todoNudgeText with a full list renders stored order with the sidebar symbo
     expect(at).toBeGreaterThan(from)
     from = at
   }
-  expect(text).toContain("- [ ] Alpha · high")
-  expect(text).toContain("- [•] Beta · medium")
-  expect(text).toContain("- [✓] Gamma · low")
-  expect(text).toContain("- [–] Delta · medium")
+})
+
+test("todoNudgeText renders subtasks with their raw dash prefix", (): void => {
+  const todos: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Parent workstream", status: "in_progress", priority: "high" },
+    { content: "- first subtask", status: "in_progress", priority: "high" },
+    { content: "- second subtask", status: "pending", priority: "medium" },
+  ])
+  const text: string = todoNudgeText(todos)
+  expect(text).toContain("- [•] Parent workstream · high")
+  expect(text).toContain("- [•] - first subtask · high")
+  expect(text).toContain("- [ ] - second subtask · medium")
+  expect(text).not.toContain("[•]   first subtask")
 })
 
 test("todoNudgeText wraps the reminder in exactly one wrapper pair", (): void => {

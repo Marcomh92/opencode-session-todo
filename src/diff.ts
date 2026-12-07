@@ -1,6 +1,6 @@
-import type { Todo, Todos } from "./model.ts"
+import { displayContent, type Todo, type Todos } from "./model.ts"
 
-const lineFor = (todo: Todo): string => `[${todo.status}|${todo.priority}] ${todo.content}`
+const lineFor = (todo: Todo): string => `[${todo.status}|${todo.priority}] ${displayContent(todo)}`
 
 const MAX_CELLS: number = 1 << 20
 
