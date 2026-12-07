@@ -24,14 +24,25 @@ export const Todos = Schema.Array(Todo).pipe(Schema.brand("TodoList"))
 export type Todos = typeof Todos.Type
 
 /**
- * Counts the todos currently marked `in_progress`.
+ * Returns true when the todo's content starts with `"- "`, marking it as a
+ * subtask. Position is not checked: placement under a parent is the model's
+ * job (see the lifecycle instructions), so an orphan `"- "` line still counts
+ * as a subtask here and is exempt from the `in_progress` limit.
+ */
+export const isSubtask = (todo: Todo): boolean => todo.content.startsWith("- ")
+
+/**
+ * Counts the top-level todos currently marked `in_progress`.
  *
- * The count is enforced against the configured limit on write, not on read, so
- * lowering the limit never makes an existing `todo.txt` unreadable.
+ * Subtasks (content starting with `"- "`) are exempt, so expanding a parent
+ * into subtasks never trips the limit. The count is enforced against the
+ * configured limit on write, not on read, so lowering the limit never makes
+ * an existing `todo.txt` unreadable.
  */
 export const inProgressCount = (todos: readonly Todo[]): number =>
   todos.reduce(
-    (count: number, todo: Todo): number => count + (todo.status === "in_progress" ? 1 : 0),
+    (count: number, todo: Todo): number =>
+      count + (todo.status === "in_progress" && !isSubtask(todo) ? 1 : 0),
     0,
   )
 

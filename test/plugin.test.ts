@@ -1272,6 +1272,45 @@ test("todowrite with two in_progress fails with a limit error and creates no fil
   ).toBe(false)
 })
 
+test("todowrite with one top-level in_progress plus in_progress subtasks succeeds", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [rule("todowrite", "*", "allow")])
+  const agent: Agent.Info = agentInfo([rule("todowrite", "*", "allow")])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const todos: unknown = [
+    { content: "Parent workstream", status: "in_progress", priority: "high" },
+    { content: "- first subtask", status: "in_progress", priority: "high" },
+    { content: "- second subtask", status: "in_progress", priority: "medium" },
+  ]
+  const outcome: ToolOutcome = await runPluginWithConfig(
+    host,
+    pinnedConfig,
+    writeOutcome(host, session, agent, [], todos),
+  )
+  const written: Todos = snapshotOf(expectSuccess(outcome)).todos
+  expect(written).toEqual(Schema.decodeUnknownSync(Todos)(todos))
+  expect(
+    await pathExists(join(directory, ".agents", "sessions", "ses_tools", "todo.txt")),
+  ).toBe(true)
+})
+
+test("the todowrite lifecycle description carries the subtask bullets", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const host: TodoHost = makeHost({
+    directory,
+    sessions: new Map<string, Session.Info>(),
+    agents: new Map<string, Agent.Info>(),
+  })
+  await runPluginWithConfig(host, pinnedConfig, Effect.void)
+  const writeDescription: string = requireTool(host, "todowrite").description
+  expect(writeDescription).toContain(
+    "A pending task may stand for a workstream (a group of related tasks).",
+  )
+  expect(writeDescription).toContain(
+    "never count toward the in_progress limit \u2014 only top-level tasks count.",
+  )
+})
+
 test.skipIf(process.platform !== "win32")(
   "permission patterns match case-insensitively on Windows",
   async (): Promise<void> => {

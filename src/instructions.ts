@@ -36,7 +36,9 @@ The following rules apply only when a TODO list is needed or already tracks unfi
 - You MUST NOT mark blocked, failed, skipped, unfinished, or unverified work completed. Unstarted or deferred work MUST remain pending; cancelled work MUST be represented as cancelled.
 - You MUST update the list after each meaningful status transition. You MUST NOT batch status updates until the end of the conversation or leave finished work in_progress.
 - Before your final response, you MUST reconcile the list with what was actually done and accurately retain unfinished work.
-- You SHOULD keep task descriptions concise and actionable.`
+- You SHOULD keep task descriptions concise and actionable.
+- A pending task may stand for a workstream (a group of related tasks). You MAY create its subtasks in advance, each content starting with "- ", forming a single flat block directly under the parent; the first task without a leading "- " ends the group. When you start it, mark the parent task in_progress.
+- Subtasks carry their own statuses but never count toward the in_progress limit — only top-level tasks count. When every subtask is completed or cancelled, you MAY remove the subtask lines or keep them as a record, and mark the parent completed or cancelled.`
 
 export const TodoCodeModeInstructions: string = `### Code Mode
 
@@ -67,7 +69,7 @@ export const TodoNamespaceDescription: string =
 
 /**
  * Builds the lifecycle block for a configured number of concurrent
- * `in_progress` todos.
+ * top-level `in_progress` todos.
  *
  * A limit of `0` means unlimited. The limit-1 output is byte-identical to
  * {@link TodoLifecycleInstructions}.

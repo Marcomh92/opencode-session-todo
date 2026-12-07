@@ -14,7 +14,7 @@ import {
 } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { type Snapshot, type TodoError, Todos } from "../src/model.ts"
+import { inProgressCount, isSubtask, type Snapshot, type Todo, type TodoError, Todos } from "../src/model.ts"
 import { makeTodoStore, makeTodoStoreWithLimit, SessionDirectory } from "../src/store.ts"
 import type { TodoStore, WriteResult } from "../src/store.ts"
 
@@ -392,6 +392,75 @@ test("a limit-2 store accepts two in_progress but rejects three", async (): Prom
   expect(await readFile(path, "utf8")).toBe(
     "(A) First status:in_progress\n(C) Second status:in_progress\n",
   )
+})
+
+test("isSubtask marks only dash-space-prefixed content", (): void => {
+  const todo = (content: string): Todo =>
+    Schema.decodeUnknownSync(Todos)([{ content, status: "pending", priority: "high" }])[0] as Todo
+  expect(isSubtask(todo("- first subtask"))).toBe(true)
+  expect(isSubtask(todo("- orphan line with no parent above it"))).toBe(true)
+  expect(isSubtask(todo("Parent workstream"))).toBe(false)
+  expect(isSubtask(todo("-no space after dash"))).toBe(false)
+  expect(isSubtask(todo("Task with - inside"))).toBe(false)
+})
+
+test("inProgressCount ignores in_progress subtasks", (): void => {
+  const todos: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Parent workstream", status: "in_progress", priority: "high" },
+    { content: "- first subtask", status: "in_progress", priority: "high" },
+    { content: "- second subtask", status: "in_progress", priority: "medium" },
+    { content: "Other pending", status: "pending", priority: "low" },
+  ])
+  expect(inProgressCount(todos)).toBe(1)
+})
+
+test("a limit-1 store accepts one top-level in_progress alongside in_progress subtasks", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_limit_subtasks")
+  const todos: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Parent workstream", status: "in_progress", priority: "high" },
+    { content: "- first subtask", status: "in_progress", priority: "high" },
+    { content: "- second subtask", status: "in_progress", priority: "medium" },
+    { content: "Other pending", status: "pending", priority: "low" },
+  ])
+  const written: WriteResult = await Effect.runPromise(store.write(session, todos))
+  expect(written.todos).toEqual(todos)
+  expect((await Effect.runPromise(store.read(session))).todos).toEqual(todos)
+})
+
+test("a limit-1 store exempts in_progress subtasks with no top-level in_progress", async (): Promise<void> => {
+  const todos: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "Pending parent", status: "pending", priority: "high" },
+    { content: "- first subtask", status: "in_progress", priority: "high" },
+    { content: "- second subtask", status: "in_progress", priority: "medium" },
+  ])
+  expect(inProgressCount(todos)).toBe(0)
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_limit_orphan_subtasks")
+  const written: WriteResult = await Effect.runPromise(store.write(session, todos))
+  expect(written.todos).toEqual(todos)
+  expect((await Effect.runPromise(store.read(session))).todos).toEqual(todos)
+})
+
+test("a limit-1 store reports only the top-level count when subtasks are present", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_limit_subtask_count")
+  const path: string = join(directory, ".agents", "sessions", "ses_limit_subtask_count", "todo.txt")
+  const stored: Todos = validTodos("Stored")
+  await Effect.runPromise(store.write(session, stored))
+  const overLimit: Todos = Schema.decodeUnknownSync(Todos)([
+    { content: "First", status: "in_progress", priority: "high" },
+    { content: "Second", status: "in_progress", priority: "low" },
+    { content: "- subtask", status: "in_progress", priority: "medium" },
+  ])
+  const error: TodoError | undefined = await failureOf(store.write(session, overLimit))
+  expect(error?._tag).toBe("TodoError")
+  expect(error?.message).toBe("At most 1 todo may be in_progress (got 2).")
+  expect((await Effect.runPromise(store.read(session))).todos).toEqual(stored)
+  expect(await readFile(path, "utf8")).toBe("(A) Stored\n")
 })
 
 test("a limit-1 store still reads an over-limit list", async (): Promise<void> => {
