@@ -88,7 +88,8 @@ test("parseConfigText with a string codeMode and an invalid maxInProgress report
 test("parseConfigText with a full valid nudge config keeps every nudge value", (): void => {
   const parsed = parsedOf(`{"nudgeEnabled": false, "nudgeForce": "strong", "nudgeInterval": 3}`)
   expect(parsed.config.nudge).toEqual({ enabled: false, force: "strong", interval: 3 })
-  expect(parsed.warnings).toEqual([])
+  expect(parsed.warnings).toHaveLength(1)
+  expect(parsed.warnings[0]).toContain(`nudgeForce "strong" is deprecated`)
 })
 
 test("parseConfigText with explicit valid nudge defaults keeps them without warnings", (): void => {
@@ -112,7 +113,21 @@ test("parseConfigText with only nudgeEnabled resolves the other nudge defaults",
 test("parseConfigText with only nudgeForce resolves the other nudge defaults", (): void => {
   const parsed = parsedOf(`{"nudgeForce": "strong"}`)
   expect(parsed.config.nudge).toEqual({ enabled: true, force: "strong", interval: 5 })
-  expect(parsed.warnings).toEqual([])
+  expect(parsed.warnings).toHaveLength(1)
+  expect(parsed.warnings[0]).toContain(`nudgeForce "strong" is deprecated`)
+})
+
+test("parseConfigText with nudgeForce strong warns once that every reminder is a separate message", (): void => {
+  const parsed = parsedOf(`{"nudgeForce": "strong"}`)
+  expect(parsed.warnings).toHaveLength(1)
+  expect(parsed.warnings[0]).toContain("deprecated")
+  expect(parsed.warnings[0]).toContain("separate user message")
+  expect(parsed.warnings[0]).toContain("same as \"soft\"")
+})
+
+test("parseConfigText with nudgeForce soft or the default emits no deprecation warning", (): void => {
+  expect(parsedOf(`{"nudgeForce": "soft"}`).warnings).toEqual([])
+  expect(parsedOf(`{}`).warnings).toEqual([])
 })
 
 test("parseConfigText with only nudgeInterval resolves the other nudge defaults", (): void => {
@@ -202,8 +217,9 @@ test("parseConfigText with three invalid nudge fields warns three times and keep
 test("parseConfigText with an invalid nudge field preserves the valid nudge fields", (): void => {
   const parsed = parsedOf(`{"nudgeEnabled": false, "nudgeForce": "strong", "nudgeInterval": 0}`)
   expect(parsed.config.nudge).toEqual({ enabled: false, force: "strong", interval: 5 })
-  expect(parsed.warnings).toHaveLength(1)
-  expect(parsed.warnings[0]).toContain("nudgeInterval")
+  expect(parsed.warnings).toHaveLength(2)
+  expect(parsed.warnings.join("\n")).toContain("nudgeInterval")
+  expect(parsed.warnings.join("\n")).toContain(`nudgeForce "strong" is deprecated`)
 })
 
 test("parseConfigText with missing nudge keys resolves the nudge defaults", (): void => {

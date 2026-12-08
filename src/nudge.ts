@@ -1,6 +1,5 @@
 import type { SessionContext } from "@opencode/plugin/effect/session"
-import type { NudgeForce } from "./config.ts"
-import type { Todo, Todos } from "./model.ts"
+import type { NudgeState, Todo, Todos } from "./model.ts"
 import { todoSymbols } from "./summary.ts"
 
 // In-flight injections are plain `Message`-shaped objects, not instances of a
@@ -9,12 +8,6 @@ import { todoSymbols } from "./summary.ts"
 // `@opencode/ai` copy would carry a different identity from the host's copy.
 // Keep the plain shape unless `@opencode/ai` becomes a host-shared dependency.
 type RequestMessage = SessionContext["messages"][number]
-
-/** Reminder delivery side: a separate message, or folded into the user's turn. */
-export interface NudgeSettings {
-  readonly force: NudgeForce
-  readonly interval: number
-}
 
 /** Identifies the synthetic message ids this module owns. */
 const SYNTHETIC_PREFIX: string = "msg_session_todo_nudge_"
@@ -63,77 +56,107 @@ export const todoNudgeText = (todos: Todos): string => {
 }
 
 /**
- * Returns the 1-based index of the model request this event is preparing.
+ * A text part enriched with the cross-plugin exclusion flags.
  *
- * The context hook fires once per model request, before the response exists, so
- * the persisted history holds one assistant message per completed request.
- * Retries observe the same index, which keeps delivery idempotent.
+ * The host's `TextPart` schema does not declare `ignored`/`synthetic`; they are
+ * runtime properties the compress plugin reads from the in-flight hook array
+ * before the provider path normalizes messages. Every nudge part must carry
+ * them so the machinery looks past the whole message.
  */
-export const modelRequestIndex = (messages: SessionContext["messages"]): number =>
-  messages.reduce(
-    (count: number, message: RequestMessage): number =>
-      count + (message.role === "assistant" ? 1 : 0),
-    1,
+type NudgeTextPart = RequestMessage["content"][number] & {
+  readonly ignored: true
+  readonly synthetic: true
+}
+
+/** Flags that make a message invisible to the compress plugin's machinery. */
+const EXCLUSION_FLAGS: ReadonlyArray<string> = ["ignored", "synthetic"]
+
+const hasExclusionFlag = (value: object): boolean =>
+  EXCLUSION_FLAGS.some(
+    (flag: string): boolean => (value as Record<string, unknown>)[flag] === true,
   )
 
-/** Tool calls that mean the agent has just seen the stored list. */
-const TODO_READ_TOOL_NAMES: ReadonlySet<string> = new Set(["todoread", "todo.read"])
-
-/** True when an assistant message's content contains a todo read tool call. */
-const hasTodoReadCall = (message: RequestMessage): boolean => {
-  for (const part of message.content) {
-    if (part.type === "tool-call" && TODO_READ_TOOL_NAMES.has(part.name)) return true
-  }
-  return false
-}
-
-/**
- * The request being prepared is step 1 of the current phase. A phase starts at
- * the last todo read (native tool or Code Mode alias); with no read it starts at
- * the beginning of the conversation. Walking backward lets the check stop at the
- * last read instead of scanning the whole history.
- */
-const stepsSinceLastTodoRead = (messages: SessionContext["messages"]): number => {
-  let steps = 1
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index]
-    if (message === undefined) continue
-    if (message.role !== "assistant") continue
-    if (hasTodoReadCall(message)) return steps
-    steps += 1
-  }
-  return steps
-}
-
-/**
- * True when the current model request is one where a reminder is due.
- *
- * Due-ness is measured in model requests since the last todo read (`todoread`
- * or the Code Mode alias `todo.read`); reads reset the phase, writes do not.
- * With no read in history the phase starts at the beginning of the conversation.
- */
-export const nudgeDue = (
-  settings: NudgeSettings,
-  messages: SessionContext["messages"],
-): boolean => settings.interval > 0 && stepsSinceLastTodoRead(messages) % settings.interval === 0
-
-/** Deterministic id for the soft-mode synthetic message. */
-export const nudgeMessageId = (sessionID: string, requestIndex: number): string =>
-  `${SYNTHETIC_PREFIX}${sessionID.replace(/[^A-Za-z0-9_-]/g, "_")}_${requestIndex}`
-
-const isSynthetic = (message: RequestMessage): boolean =>
+const isOwnNudge = (message: RequestMessage): boolean =>
   message.id !== undefined && message.id.startsWith(SYNTHETIC_PREFIX)
+
+const isExcludedPart = (part: RequestMessage["content"][number]): boolean =>
+  part.type === "text" && hasExclusionFlag(part)
+
+/**
+ * True when a message must not influence nudge timing: one of our own
+ * reminders, a message flagged `ignored`/`synthetic`, or a message whose every
+ * part is a text part carrying one of those flags. Mirrors the compress
+ * plugin's ignored-message contract, so its injected messages never shift a
+ * request frame.
+ */
+const isExcludedMessage = (message: RequestMessage): boolean =>
+  isOwnNudge(message)
+  || hasExclusionFlag(message)
+  || (message.content.length > 0 && message.content.every(isExcludedPart))
+
+/**
+ * Identifies the request a hook fire is preparing.
+ *
+ * The tail (last non-excluded message) changes exactly when a completion, a
+ * tool result, or a user message is appended, so a retry of the same request
+ * keeps the same frame. Deliberately not a message count: the compress plugin
+ * filters retired messages from the array, so counts would drift.
+ */
+export const nudgeFrame = (messages: SessionContext["messages"]): string => {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message: RequestMessage | undefined = messages[index]
+    if (message === undefined || isExcludedMessage(message)) continue
+    return message.id ?? `${message.role}:${JSON.stringify(message.content)}`
+  }
+  return ""
+}
+
+/**
+ * Advances the persisted request counter when `messages` shows a new request.
+ *
+ * The same state object is returned when the frame did not change, so the
+ * store update skips the rewrite for retries of the request already counted.
+ */
+export const advanceNudgeRequest = (
+  state: NudgeState,
+  messages: SessionContext["messages"],
+): NudgeState => {
+  const frame: string = nudgeFrame(messages)
+  return frame === state.frame ? state : { ...state, request: state.request + 1, frame }
+}
+
+/**
+ * True when the current request is a reminder boundary.
+ *
+ * Due-ness is measured in persisted model-request numbers since the last todo
+ * read; reads reset the phase, writes do not, and the request in which a read
+ * ran is itself never a boundary. `request` is `0` before the first hook fire,
+ * which is never due.
+ */
+export const nudgeDue = (state: NudgeState, interval: number): boolean =>
+  interval > 0
+  && state.request > 0
+  && state.request > state.readAt
+  && (state.request - state.readAt) % interval === 0
+
+/**
+ * Id for a nudge emission. `request` is the persisted monotonic request number
+ * and `emitted` the persisted emission count, so a successor can never inherit
+ * an id that the compress plugin already retired.
+ */
+export const nudgeMessageId = (
+  sessionID: string,
+  request: number,
+  emitted: number,
+): string => `${SYNTHETIC_PREFIX}${sessionID.replace(/[^A-Za-z0-9_-]/g, "_")}_${request}_${emitted}`
 
 const pendingToolCall = (message: RequestMessage): boolean =>
   message.content.some((part): boolean => part.type === "tool-call")
 
-const isNudgePart = (part: RequestMessage["content"][number]): boolean =>
-  part.type === "text" && part.metadata?.[NUDGE_MARKER] === true
-
 /**
- * Removes synthetic reminders left by an earlier fire. The hook runs per model
- * request and a host may reuse the mutated array across a tool loop; without
- * this, stale messages would accumulate mid-history.
+ * Removes reminders left by an earlier fire. The host may reuse the mutated
+ * request array across a tool loop or a retry; without this, stale messages
+ * would accumulate mid-history. Only our own id prefix is touched.
  */
 const stripSyntheticMessages = (messages: SessionContext["messages"]): void => {
   for (let index = messages.length - 1; index >= 0; index--) {
@@ -143,97 +166,41 @@ const stripSyntheticMessages = (messages: SessionContext["messages"]): void => {
   }
 }
 
-/**
- * Removes strong-mode reminder parts left by an earlier fire. The part lives on
- * a real user message; if the host reuses the array and a newer user message
- * arrives, the old part would otherwise persist mid-history with an outdated
- * list.
- */
-const stripNudgeParts = (messages: SessionContext["messages"]): void => {
-  for (let index = 0; index < messages.length; index++) {
-    const message: RequestMessage | undefined = messages[index]
-    if (message === undefined) continue
-    const content = message.content.filter((part): boolean => !isNudgePart(part))
-    if (content.length === message.content.length) continue
-    messages[index] = { ...message, content }
-  }
-}
+const nudgePart = (text: string): NudgeTextPart => ({
+  type: "text",
+  text,
+  ignored: true,
+  synthetic: true,
+  metadata: { [NUDGE_MARKER]: true },
+})
+
+const nudgeMessage = (id: string, text: string): RequestMessage => ({
+  id,
+  role: "user",
+  content: [nudgePart(text)],
+  metadata: { [NUDGE_MARKER]: true },
+})
 
 /**
- * Appends a separate synthetic user message at the tail.
+ * Delivers the reminder as a separate user message at the tail.
  *
- * The tail is the cheapest cache position and never splits a tool-call from its
- * result. When the last message is an assistant message whose tool call has not
- * been answered yet, insertion is skipped for this request; the cadence point is
- * not re-attempted, so the next reminder is the following interval multiple. A
- * retry of the same request re-fires this function and may deliver then. When a
- * message with the same id is already present, it is replaced in place, which
- * keeps same-request retries idempotent.
- */
-export const injectSoftNudge = (
-  messages: SessionContext["messages"],
-  text: string,
-  id: string,
-): void => {
-  const synthetic: RequestMessage = {
-    id,
-    role: "user",
-    content: [{ type: "text", text }],
-  }
-  const existing: number = messages.findIndex(
-    (message: RequestMessage): boolean => message.id === id,
-  )
-  if (existing !== -1) {
-    messages[existing] = synthetic
-    return
-  }
-  const last: RequestMessage | undefined = messages.at(-1)
-  if (last !== undefined && last.role === "assistant" && pendingToolCall(last)) return
-  messages.push(synthetic)
-}
-
-/**
- * Folds the reminder into the last real user message.
- *
- * Message content is readonly in the v2 schema, so the whole message is
- * replaced in the mutable request array instead of mutating a part. The injected
- * part carries a metadata marker, so a repeated fire replaces it instead of
- * stacking another copy.
- */
-export const injectStrongNudge = (
-  messages: SessionContext["messages"],
-  text: string,
-): void => {
-  const index: number = messages.findLastIndex(
-    (message: RequestMessage): boolean => message.role === "user" && !isSynthetic(message),
-  )
-  const target: RequestMessage | undefined = messages[index]
-  if (index === -1 || target === undefined) return
-  const at: number = target.content.findIndex(isNudgePart)
-  const nudgePart = { type: "text" as const, text, metadata: { [NUDGE_MARKER]: true } }
-  const content: RequestMessage["content"] = at === -1
-    ? [...target.content, nudgePart]
-    : target.content.map((part, position) => position === at ? nudgePart : part)
-  messages[index] = { ...target, content }
-}
-
-/**
- * Delivers the reminder using the configured method.
- *
- * Any reminder left by an earlier fire is removed first, so a reused request
- * array keeps at most one up-to-date reminder.
+ * The message is text-only, and its sole part carries the cross-plugin
+ * exclusion flags, so the compress plugin neither counts it, gives it an id or
+ * range, nor keeps it through a compress. The wrapper, id prefix, and metadata
+ * marker give that plugin three independent ways to recognize our reminders.
+ * Delivery is skipped when the last message is an assistant message whose tool
+ * call has not been answered yet, because a user message between a tool call
+ * and its result is invalid for providers. The caller must not record a fire
+ * when `false` is returned.
  */
 export const deliverNudge = (
   messages: SessionContext["messages"],
   text: string,
-  force: NudgeForce,
-  delivery: { readonly sessionID: string; readonly requestIndex: number },
-): void => {
+  id: string,
+): boolean => {
   stripSyntheticMessages(messages)
-  stripNudgeParts(messages)
-  if (force === "strong") {
-    injectStrongNudge(messages, text)
-    return
-  }
-  injectSoftNudge(messages, text, nudgeMessageId(delivery.sessionID, delivery.requestIndex))
+  const last: RequestMessage | undefined = messages.at(-1)
+  if (last !== undefined && last.role === "assistant" && pendingToolCall(last)) return false
+  messages.push(nudgeMessage(id, text))
+  return true
 }

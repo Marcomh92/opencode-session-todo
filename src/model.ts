@@ -65,6 +65,32 @@ export type SessionName = typeof SessionName.Type
 export const Snapshot = Schema.Struct({ path: Schema.String, todos: Todos })
 export type Snapshot = typeof Snapshot.Type
 
+/**
+ * Persisted automatic-nudge cadence for one session.
+ *
+ * Kept outside `todo.txt` so the todo document stays exactly what the model
+ * wrote. `request` advances once per observed model request (`frame` dedupes
+ * retries of the same request); `readAt` and `fireAt` are request numbers with
+ * `0` meaning "never"; `emitted` feeds unique nudge message ids.
+ */
+export const NudgeState = Schema.Struct({
+  request: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+  frame: Schema.NullOr(Schema.String),
+  readAt: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+  fireAt: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+  emitted: Schema.Number.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0)),
+})
+export type NudgeState = typeof NudgeState.Type
+
+/** Cadence before the first nudge hook has observed a model request. */
+export const initialNudgeState: NudgeState = Object.freeze({
+  request: 0,
+  frame: null,
+  readAt: 0,
+  fireAt: 0,
+  emitted: 0,
+})
+
 export class TodoError extends Schema.TaggedError<TodoError>()("TodoError", {
   message: Schema.String,
 }) {}

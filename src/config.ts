@@ -2,7 +2,14 @@ import { Effect, Schema } from "effect"
 import { readFile } from "node:fs/promises"
 import { fileURLToPath } from "node:url"
 
-/** Delivery side for the automatic TODO reminder. */
+/**
+ * Delivery side for the automatic TODO reminder.
+ *
+ * Both values deliver a separate synthetic user message. Folding a reminder
+ * into a real user message is no longer supported: the compress plugin's
+ * exclusion contract requires every nudge to be its own message. `"strong"` is
+ * retained only so existing configurations keep loading.
+ */
 export type NudgeForce = "soft" | "strong"
 
 /** Automatic TODO reminder settings. */
@@ -10,8 +17,9 @@ export interface NudgeConfig {
   /** When `false`, no reminder is ever injected. Defaults to `true`. */
   readonly enabled: boolean
   /**
-   * `"soft"` inserts a separate synthetic user message; `"strong"` folds the
-   * reminder into the last real user message. Defaults to `"soft"`.
+   * Retained for configuration compatibility; both values now insert a
+   * separate synthetic user message. `"strong"` logs a deprecation warning.
+   * Defaults to `"soft"`.
    */
   readonly force: NudgeForce
   /**
@@ -128,6 +136,12 @@ export const parseConfigText = (text: string): ParsedConfig => {
     ) {
       warnings.push(invalid("nudgeForce", decoded.nudgeForce, defaultNudge.force))
     } else if (decoded.nudgeForce !== undefined) {
+      if (decoded.nudgeForce === "strong") {
+        warnings.push(
+          `nudgeForce "strong" is deprecated in ${configPath}; `
+            + `every reminder is now a separate user message (same as "soft")`,
+        )
+      }
       nudge = { ...nudge, force: decoded.nudgeForce }
     }
     if (decoded.nudgeInterval !== undefined && !isInterval(decoded.nudgeInterval)) {

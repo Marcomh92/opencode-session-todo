@@ -91,6 +91,7 @@ interface TodoHost {
   readonly events: ReadonlyArray<ReadonlyArray<unknown>>
   readonly dispatchContext: ContextHook
   readonly activeContextHooks: () => number
+  readonly rpcHandlers: () => unknown
 }
 
 const effectiveToolName = (tool: Tool.Info): string => {
@@ -105,6 +106,7 @@ const makeHost = (options: HostOptions): TodoHost => {
   const namespaces: Tool.Namespace[] = []
   const events: unknown[][] = []
   const contextHooks: Array<ContextHook> = []
+  let capturedRpcHandlers: unknown
   const editor: ToolEditor = {
     list: (): readonly (Tool.Info & { readonly id: string })[] =>
       [...tools.entries()].map(([id, tool]): Tool.Info & { readonly id: string } => ({
@@ -146,7 +148,7 @@ const makeHost = (options: HostOptions): TodoHost => {
         handlers: RpcHandlers<NoInfer<D>>,
       ): Effect.Effect<RpcRegistration<D>, unknown, Scope.Scope> => {
         void definition
-        void handlers
+        capturedRpcHandlers = handlers
         return Effect.succeed({
           dispose: Effect.void,
           events: {
@@ -198,7 +200,9 @@ const makeHost = (options: HostOptions): TodoHost => {
 
   const activeContextHooks = (): number => contextHooks.length
 
-  return { context, tools, namespaces, events, dispatchContext, activeContextHooks }
+  const rpcHandlers = (): unknown => capturedRpcHandlers
+
+  return { context, tools, namespaces, events, dispatchContext, activeContextHooks, rpcHandlers }
 }
 
 type ToolOutcome = Result.Result<Tool.Result, unknown>
@@ -2167,22 +2171,24 @@ type NudgeHookMessage = NudgeHookMessages[number]
 const nudgeHookMessage = (value: Record<string, unknown>): NudgeHookMessage =>
   value as unknown as NudgeHookMessage
 
-const nudgeHookUser = (text: string): NudgeHookMessage =>
-  nudgeHookMessage({ role: "user", content: [{ type: "text", text }] })
+const nudgeHookUser = (text: string, id?: string): NudgeHookMessage =>
+  nudgeHookMessage({
+    ...(id === undefined ? {} : { id }),
+    role: "user",
+    content: [{ type: "text", text }],
+  })
 
-const nudgeHookAssistant = (text = "ack"): NudgeHookMessage =>
-  nudgeHookMessage({ role: "assistant", content: [{ type: "text", text }] })
+const nudgeHookAssistant = (text = "ack", id?: string): NudgeHookMessage =>
+  nudgeHookMessage({
+    ...(id === undefined ? {} : { id }),
+    role: "assistant",
+    content: [{ type: "text", text }],
+  })
 
 const nudgeHookAssistantToolCall = (): NudgeHookMessage =>
   nudgeHookMessage({
     role: "assistant",
     content: [{ type: "tool-call", id: "call_1", name: "todowrite", input: {} }],
-  })
-
-const nudgeHookAssistantReadCall = (name = "todoread"): NudgeHookMessage =>
-  nudgeHookMessage({
-    role: "assistant",
-    content: [{ type: "tool-call", id: "call_1", name, input: {} }],
   })
 
 const nudgeHookHistory = (assistants: number, lastToolCall = false): NudgeHookMessages => {
@@ -2212,11 +2218,32 @@ const nudgeHookHost = (directory: string): TodoHost =>
 
 const nudgeReminders = (messages: NudgeHookMessages): NudgeHookMessage[] =>
   messages.filter((current): boolean =>
-    (current.id !== undefined && current.id.startsWith("msg_session_todo_nudge_"))
-    || current.content.some((part): boolean =>
-      part.type === "text" && part.metadata?.["session-todo-nudge"] === true
-    )
+    current.id !== undefined && current.id.startsWith("msg_session_todo_nudge_")
   )
+
+const nudgeStatePath = (directory: string): string =>
+  join(directory, ".agents", "sessions", "ses_hook", "nudge.json")
+
+const readNudgeFile = async (directory: string): Promise<Record<string, unknown>> =>
+  JSON.parse(await readFile(nudgeStatePath(directory), "utf8")) as Record<string, unknown>
+
+const nudgeHookIgnoredUser = (text: string): NudgeHookMessage =>
+  nudgeHookMessage({ role: "user", ignored: true, content: [{ type: "text", text }] })
+
+const nudgeHookSyntheticAssistant = (text: string): NudgeHookMessage =>
+  nudgeHookMessage({ role: "assistant", synthetic: true, content: [{ type: "text", text }] })
+
+const nudgeHookAllFlaggedUser = (): NudgeHookMessage =>
+  nudgeHookMessage({
+    role: "user",
+    content: [
+      { type: "text", text: "one", ignored: true },
+      { type: "text", text: "two", synthetic: true },
+    ],
+  })
+
+const nudgeMarkerOf = (value: unknown): unknown =>
+  (value as { readonly metadata?: Record<string, unknown> }).metadata?.["session-todo-nudge"]
 
 const captureConsoleLog = (): { readonly lines: Array<string>; readonly restore: () => void } => {
   const lines: Array<string> = []
@@ -2229,23 +2256,32 @@ const captureConsoleLog = (): { readonly lines: Array<string>; readonly restore:
 const lastTextOf = (current: NudgeHookMessage): string =>
   current.content.map((part): string => part.type === "text" ? part.text : "").join("\n")
 
-test("nudge hook injects a soft empty-list reminder at the interval boundary", async (): Promise<void> => {
+test("nudge hook delivers a separate flagged user message at the first due boundary", async (): Promise<void> => {
   const directory: string = await temporary()
   const host: TodoHost = nudgeHookHost(directory)
   const messages: NudgeHookMessages = nudgeHookHistory(4)
   const event: SessionContext = sessionContext([], bothTodoTools(), messages)
-  await runPluginWithConfig(host, nudgeHookConfig("soft", 5), host.dispatchContext(event))
+  await runPluginWithConfig(host, nudgeHookConfig("soft", 1), host.dispatchContext(event))
   expect(event.system).toHaveLength(1)
   expect(messages).toHaveLength(6)
   const last: NudgeHookMessage | undefined = messages.at(-1)
   expect(last?.role).toBe("user")
-  expect(last?.id).toBe("msg_session_todo_nudge_ses_hook_5")
-  expect(lastTextOf(last as NudgeHookMessage)).toContain("<session-todo-nudge>")
-  expect(lastTextOf(last as NudgeHookMessage)).toContain("Automatic TODO reminder")
-  expect(lastTextOf(last as NudgeHookMessage)).toContain("No TODO list has been created")
+  expect(last?.id).toBe("msg_session_todo_nudge_ses_hook_1_1")
+  expect(nudgeMarkerOf(last)).toBe(true)
+  expect(last?.content).toHaveLength(1)
+  const part: NudgeHookMessage["content"][number] | undefined = last?.content.at(0)
+  expect(part?.type).toBe("text")
+  const text: string = part?.type === "text" ? part.text : ""
+  expect(text).toContain("<session-todo-nudge>")
+  expect(text).toContain("Automatic TODO reminder")
+  expect(text).toContain("No TODO list has been created")
+  expect((part as unknown as { readonly ignored?: unknown }).ignored).toBe(true)
+  expect((part as unknown as { readonly synthetic?: unknown }).synthetic).toBe(true)
+  expect(nudgeMarkerOf(part)).toBe(true)
+  expect(nudgeReminders(messages)).toHaveLength(1)
 })
 
-test("nudge hook injects the stored list in order at the interval boundary", async (): Promise<void> => {
+test("nudge hook injects the stored list in order at the due boundary", async (): Promise<void> => {
   const directory: string = await temporary()
   const host: TodoHost = nudgeHookHost(directory)
   const sessionPath: string = join(directory, ".agents", "sessions", "ses_hook")
@@ -2253,14 +2289,19 @@ test("nudge hook injects the stored list in order at the interval boundary", asy
   await writeFile(join(sessionPath, "todo.txt"), "(A) Alpha\n(B) Beta\n", "utf8")
   const messages: NudgeHookMessages = nudgeHookHistory(4)
   const event: SessionContext = sessionContext([], bothTodoTools(), messages)
-  await runPluginWithConfig(host, nudgeHookConfig("soft", 5), host.dispatchContext(event))
+  await runPluginWithConfig(host, nudgeHookConfig("soft", 1), host.dispatchContext(event))
   const text: string = lastTextOf(messages.at(-1) as NudgeHookMessage)
   expect(text).toContain("- [ ] Alpha · high")
   expect(text).toContain("- [ ] Beta · medium")
   expect(text.indexOf("Alpha")).toBeLessThan(text.indexOf("Beta"))
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_1_1")
 })
 
-test("nudge hook skips delivery off the interval while keeping the instruction", async (): Promise<void> => {
+test("nudge hook stays quiet off the interval while keeping the instruction", async (): Promise<void> => {
+  const frames: Readonly<Record<number, string>> = {
+    0: `user:[{"type":"text","text":"start"}]`,
+    3: `assistant:[{"type":"text","text":"reply 2"}]`,
+  }
   for (const assistants of [0, 3]) {
     const directory: string = await temporary()
     const host: TodoHost = nudgeHookHost(directory)
@@ -2270,99 +2311,133 @@ test("nudge hook skips delivery off the interval while keeping the instruction",
     expect(event.system, `assistants=${assistants}`).toHaveLength(1)
     expect(messages, `assistants=${assistants}`).toHaveLength(assistants + 1)
     expect(nudgeReminders(messages), `assistants=${assistants}`).toHaveLength(0)
+    expect(await readNudgeFile(directory), `assistants=${assistants}`).toEqual({
+      request: 1,
+      frame: frames[assistants],
+      readAt: 0,
+      fireAt: 0,
+      emitted: 0,
+    })
   }
 })
 
-test("nudge hook delays delivery after a todoread reset", async (): Promise<void> => {
-  for (const name of ["todoread", "todo.read"]) {
+test("nudge hook delays delivery after a todoread or todo.read reset", async (): Promise<void> => {
+  for (const name of ["todoread", "todo_read"] as const) {
     const directory: string = await temporary()
-    const host: TodoHost = nudgeHookHost(directory)
-    const messages: NudgeHookMessages = [
-      nudgeHookUser("start"),
-      nudgeHookAssistant("one"),
-      nudgeHookAssistant("two"),
-      nudgeHookAssistant("three"),
-      nudgeHookAssistantReadCall(name),
-    ] as unknown as NudgeHookMessages
+    const session: Session.Info = sessionInfo(directory, [baseAllow], "ses_hook")
+    const agent: Agent.Info = agentInfo([baseAllow])
+    const host: TodoHost = sessionHost(directory, session, agent)
+    const config: TodoConfig = nudgeHookConfig("soft", 5)
+    const messages: NudgeHookMessages = nudgeHookHistory(4)
     const event: SessionContext = sessionContext([], bothTodoTools(), messages)
-    await runPluginWithConfig(host, nudgeHookConfig("soft", 5), host.dispatchContext(event))
-    expect(event.system, name).toHaveLength(1)
-    expect(messages, name).toHaveLength(5)
-    expect(nudgeReminders(messages), name).toHaveLength(0)
+    const context: Tool.Context = toolContext(session.id, agent.id)
+    await runPluginWithConfig(host, config, host.dispatchContext(event))
+    const read = await runPluginWithConfig(host, config, callTool(host, name, {}, context))
+    expectSuccess(read)
+    for (let index = 0; index < 4; index += 1) {
+      messages.push(nudgeHookAssistant(`later ${index}`))
+      await runPluginWithConfig(host, config, host.dispatchContext(event))
+      expect(nudgeReminders(messages), `${name} request ${index + 2}`).toHaveLength(0)
+    }
+    messages.push(nudgeHookAssistant("due"))
+    await runPluginWithConfig(host, config, host.dispatchContext(event))
+    expect(nudgeReminders(messages), `${name} (due)`).toHaveLength(1)
+    expect(messages.at(-1)?.id, `${name} (due)`).toBe("msg_session_todo_nudge_ses_hook_6_1")
+    expect(await readNudgeFile(directory), `${name} (due)`).toMatchObject({ readAt: 1 })
   }
 })
 
-test("nudge hook stays quiet before the relative due point and fires at it", async (): Promise<void> => {
-  for (const name of ["todoread", "todo.read"]) {
-    const earlyDirectory: string = await temporary()
-    const earlyHost: TodoHost = nudgeHookHost(earlyDirectory)
-    const early: NudgeHookMessages = [
-      nudgeHookUser("start"),
-      nudgeHookAssistantReadCall(name),
-      nudgeHookAssistant("one"),
-      nudgeHookAssistant("two"),
-      nudgeHookAssistant("three"),
-    ] as unknown as NudgeHookMessages
-    const earlyEvent: SessionContext = sessionContext([], bothTodoTools(), early)
-    await runPluginWithConfig(
-      earlyHost,
-      nudgeHookConfig("soft", 5),
-      earlyHost.dispatchContext(earlyEvent),
-    )
-    expect(early, `${name} (early)`).toHaveLength(5)
-    expect(nudgeReminders(early), `${name} (early)`).toHaveLength(0)
-
-    const dueDirectory: string = await temporary()
-    const dueHost: TodoHost = nudgeHookHost(dueDirectory)
-    const due: NudgeHookMessages = [
-      ...early,
-      nudgeHookAssistant("four"),
-    ] as unknown as NudgeHookMessages
-    const dueEvent: SessionContext = sessionContext([], bothTodoTools(), due)
-    await runPluginWithConfig(
-      dueHost,
-      nudgeHookConfig("soft", 5),
-      dueHost.dispatchContext(dueEvent),
-    )
-    expect(due, `${name} (due)`).toHaveLength(7)
-    expect(nudgeReminders(due), `${name} (due)`).toHaveLength(1)
-    expect(due.at(-1)?.id, `${name} (due)`).toBe("msg_session_todo_nudge_ses_hook_6")
+test("nudge hook reaches the boundary after repeated new-frame requests", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const host: TodoHost = nudgeHookHost(directory)
+  const config: TodoConfig = nudgeHookConfig("soft", 5)
+  const messages: NudgeHookMessages = [nudgeHookUser("start", "u0")]
+  const event: SessionContext = sessionContext([], bothTodoTools(), messages)
+  for (let index = 0; index < 4; index += 1) {
+    messages.push(nudgeHookAssistant(`reply ${index}`, `a${index}`))
+    await runPluginWithConfig(host, config, host.dispatchContext(event))
+    expect(nudgeReminders(messages), `request ${index + 1}`).toHaveLength(0)
   }
+  messages.push(nudgeHookAssistant("reply 4", "a4"))
+  await runPluginWithConfig(host, config, host.dispatchContext(event))
+  expect(event.system).toHaveLength(1)
+  expect(nudgeReminders(messages)).toHaveLength(1)
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_5_1")
+  expect(await readNudgeFile(directory)).toMatchObject({
+    request: 5,
+    frame: "a4",
+    emitted: 1,
+    fireAt: 5,
+  })
+})
+
+test("nudge hook allocates a new emission at the second boundary", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const host: TodoHost = nudgeHookHost(directory)
+  const config: TodoConfig = nudgeHookConfig("soft", 5)
+  const messages: NudgeHookMessages = [nudgeHookUser("start", "u0")]
+  const event: SessionContext = sessionContext([], bothTodoTools(), messages)
+  for (let index = 0; index < 10; index += 1) {
+    messages.push(nudgeHookAssistant(`reply ${index}`, `a${index}`))
+    await runPluginWithConfig(host, config, host.dispatchContext(event))
+  }
+  expect(nudgeReminders(messages)).toHaveLength(1)
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_10_2")
+  expect(await readNudgeFile(directory)).toMatchObject({
+    request: 10,
+    frame: "a9",
+    emitted: 2,
+    fireAt: 10,
+  })
 })
 
 test("nudge hook fires at the default boundary when nudge settings are omitted", async (): Promise<void> => {
   const directory: string = await temporary()
   const host: TodoHost = nudgeHookHost(directory)
-  const messages: NudgeHookMessages = nudgeHookHistory(4)
+  const messages: NudgeHookMessages = [nudgeHookUser("start")]
   const event: SessionContext = sessionContext([], bothTodoTools(), messages)
   const config: TodoConfig = { codeMode: true, maxInProgress: 1 }
+  for (let index = 0; index < 4; index += 1) {
+    messages.push(nudgeHookAssistant(`reply ${index}`))
+    await runPluginWithConfig(host, config, host.dispatchContext(event))
+    expect(nudgeReminders(messages), `request ${index + 1}`).toHaveLength(0)
+  }
+  messages.push(nudgeHookAssistant("reply 4"))
   await runPluginWithConfig(host, config, host.dispatchContext(event))
   expect(event.system).toHaveLength(1)
-  expect(messages).toHaveLength(6)
   expect(nudgeReminders(messages)).toHaveLength(1)
-  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_5")
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_5_1")
 })
 
-test("nudge hook skips delivery when the nudge is disabled", async (): Promise<void> => {
+test("nudge hook with a disabled nudge creates no nudge state", async (): Promise<void> => {
   const directory: string = await temporary()
-  const host: TodoHost = nudgeHookHost(directory)
+  const session: Session.Info = sessionInfo(directory, [baseAllow], "ses_hook")
+  const agent: Agent.Info = agentInfo([baseAllow])
+  const host: TodoHost = sessionHost(directory, session, agent)
   const messages: NudgeHookMessages = nudgeHookHistory(4)
   const event: SessionContext = sessionContext([], bothTodoTools(), messages)
   await runPluginWithConfig(host, pinnedConfig, host.dispatchContext(event))
   expect(event.system).toHaveLength(1)
   expect(messages).toHaveLength(5)
   expect(nudgeReminders(messages)).toHaveLength(0)
+  expect(await pathExists(nudgeStatePath(directory))).toBe(false)
+  const context: Tool.Context = toolContext(session.id, agent.id)
+  expectSuccess(
+    await runPluginWithConfig(host, pinnedConfig, callTool(host, "todoread", {}, context)),
+  )
+  expect(await pathExists(nudgeStatePath(directory))).toBe(false)
 })
 
-test("nudge hook skips delivery when todowrite is absent", async (): Promise<void> => {
+test("nudge hook without todowrite skips delivery and writes no state", async (): Promise<void> => {
   for (const tools of [{ todoread: toolEntry("reads") }, {}] as const) {
     const directory: string = await temporary()
     const host: TodoHost = nudgeHookHost(directory)
     const messages: NudgeHookMessages = nudgeHookHistory(4)
     const event: SessionContext = sessionContext([], tools, messages)
-    await runPluginWithConfig(host, nudgeHookConfig("soft", 5), host.dispatchContext(event))
+    await runPluginWithConfig(host, nudgeHookConfig("soft", 1), host.dispatchContext(event))
     expect(messages).toHaveLength(5)
     expect(nudgeReminders(messages)).toHaveLength(0)
+    expect(await pathExists(nudgeStatePath(directory))).toBe(false)
   }
 })
 
@@ -2384,14 +2459,15 @@ test("nudge hook skips delivery for child sessions and strips the todo tools", a
   expect(event.system).toHaveLength(0)
   expect(messages).toHaveLength(5)
   expect(nudgeReminders(messages)).toHaveLength(0)
+  expect(await pathExists(nudgeStatePath(directory))).toBe(false)
 })
 
-test("repeated due dispatches keep one instruction and one soft reminder", async (): Promise<void> => {
+test("repeated due dispatches keep one instruction and one reminder", async (): Promise<void> => {
   const directory: string = await temporary()
   const host: TodoHost = nudgeHookHost(directory)
   const messages: NudgeHookMessages = nudgeHookHistory(4)
   const event: SessionContext = sessionContext([], bothTodoTools(), messages)
-  const config: TodoConfig = nudgeHookConfig("soft", 5)
+  const config: TodoConfig = nudgeHookConfig("soft", 1)
   await runPluginWithConfig(
     host,
     config,
@@ -2404,45 +2480,73 @@ test("repeated due dispatches keep one instruction and one soft reminder", async
   expect(occurrences(event.system, "### `todowrite`")).toBe(1)
   expect(messages).toHaveLength(6)
   expect(nudgeReminders(messages)).toHaveLength(1)
-  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_5")
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_1_1")
+  expect(await readNudgeFile(directory)).toMatchObject({ request: 1, emitted: 1, fireAt: 1 })
 })
 
-test("nudge hook in strong mode folds the reminder into the last real user message", async (): Promise<void> => {
+test("nudge hook in strong mode delivers the same separate message as soft", async (): Promise<void> => {
   const directory: string = await temporary()
   const host: TodoHost = nudgeHookHost(directory)
   const messages: NudgeHookMessages = nudgeHookHistory(4)
   const event: SessionContext = sessionContext([], bothTodoTools(), messages)
-  await runPluginWithConfig(host, nudgeHookConfig("strong", 5), host.dispatchContext(event))
+  await runPluginWithConfig(host, nudgeHookConfig("strong", 1), host.dispatchContext(event))
+  expect(event.system).toHaveLength(1)
+  expect(messages).toHaveLength(6)
+  expect(nudgeReminders(messages)).toHaveLength(1)
+  const last: NudgeHookMessage | undefined = messages.at(-1)
+  expect(last?.role).toBe("user")
+  expect(last?.id).toBe("msg_session_todo_nudge_ses_hook_1_1")
+  expect(last?.content).toHaveLength(1)
+  expect(nudgeMarkerOf(last)).toBe(true)
+  expect(lastTextOf(last as NudgeHookMessage)).toContain("Automatic TODO reminder")
+  const first: NudgeHookMessage = messages[0] as NudgeHookMessage
+  expect(first.content).toHaveLength(1)
+  expect(lastTextOf(first)).toBe("start")
+})
+
+test("ignored and synthetic messages do not shift the nudge cadence", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const host: TodoHost = nudgeHookHost(directory)
+  const config: TodoConfig = nudgeHookConfig("soft", 1)
+  const messages: NudgeHookMessages = nudgeHookHistory(1)
+  const event: SessionContext = sessionContext([], bothTodoTools(), messages)
+  await runPluginWithConfig(host, config, host.dispatchContext(event))
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_1_1")
+  messages.push(nudgeHookIgnoredUser("hidden"))
+  messages.push(nudgeHookSyntheticAssistant("also hidden"))
+  messages.push(nudgeHookAllFlaggedUser())
+  await runPluginWithConfig(host, config, host.dispatchContext(event))
+  expect(nudgeReminders(messages)).toHaveLength(1)
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_1_1")
+  expect(await readNudgeFile(directory)).toMatchObject({ request: 1, emitted: 1 })
+})
+
+test("nudge hook ignores removal of retired mid-history messages", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const host: TodoHost = nudgeHookHost(directory)
+  const config: TodoConfig = nudgeHookConfig("soft", 5)
+  const messages: NudgeHookMessages = nudgeHookHistory(4)
+  const event: SessionContext = sessionContext([], bothTodoTools(), messages)
+  await runPluginWithConfig(host, config, host.dispatchContext(event))
+  messages.splice(1, 2)
+  await runPluginWithConfig(host, config, host.dispatchContext(event))
+  expect(nudgeReminders(messages)).toHaveLength(0)
+  expect(await readNudgeFile(directory)).toMatchObject({ request: 1, emitted: 0 })
+  messages.push(nudgeHookAssistant("fresh"))
+  await runPluginWithConfig(host, config, host.dispatchContext(event))
+  expect(await readNudgeFile(directory)).toMatchObject({ request: 2, emitted: 0 })
+})
+
+test("nudge hook with a non-positive interval delivers nothing and writes no state", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const host: TodoHost = nudgeHookHost(directory)
+  const messages: NudgeHookMessages = nudgeHookHistory(4)
+  const event: SessionContext = sessionContext([], bothTodoTools(), messages)
+  await runPluginWithConfig(host, nudgeHookConfig("soft", 0), host.dispatchContext(event))
   expect(event.system).toHaveLength(1)
   expect(messages).toHaveLength(5)
-  expect(nudgeReminders(messages)).toHaveLength(1)
-  const target: NudgeHookMessage = messages[0] as NudgeHookMessage
-  expect(target.content).toHaveLength(2)
-  expect(lastTextOf(target)).toContain("Automatic TODO reminder")
-  const tagged = target.content.filter((part): boolean =>
-    part.type === "text" && part.metadata?.["session-todo-nudge"] === true
-  )
-  expect(tagged).toHaveLength(1)
-})
-
-test("nudge hook strong re-fire replaces the tagged part without stacking", async (): Promise<void> => {
-  const directory: string = await temporary()
-  const host: TodoHost = nudgeHookHost(directory)
-  const messages: NudgeHookMessages = nudgeHookHistory(4)
-  const event: SessionContext = sessionContext([], bothTodoTools(), messages)
-  const config: TodoConfig = nudgeHookConfig("strong", 5)
-  await runPluginWithConfig(
-    host,
-    config,
-    Effect.gen(function*(): Effect.fn.Return<void, never> {
-      yield* host.dispatchContext(event)
-      const first: string = JSON.stringify(messages)
-      yield* host.dispatchContext(event)
-      expect(JSON.stringify(messages)).toBe(first)
-    }),
-  )
-  expect((messages[0] as NudgeHookMessage).content).toHaveLength(2)
-  expect(nudgeReminders(messages)).toHaveLength(1)
+  expect(nudgeReminders(messages)).toHaveLength(0)
+  expect(await pathExists(nudgeStatePath(directory))).toBe(false)
 })
 
 test("nudge hook with a malformed todo file logs and skips without failing the model request", async (): Promise<void> => {
@@ -2454,8 +2558,11 @@ test("nudge hook with a malformed todo file logs and skips without failing the m
   const messages: NudgeHookMessages = nudgeHookHistory(4)
   const event: SessionContext = sessionContext([], bothTodoTools(), messages)
   const captured = captureConsoleLog()
-  await runPluginWithConfig(host, nudgeHookConfig("soft", 5), host.dispatchContext(event))
-  captured.restore()
+  try {
+    await runPluginWithConfig(host, nudgeHookConfig("soft", 1), host.dispatchContext(event))
+  } finally {
+    captured.restore()
+  }
   expect(event.system).toHaveLength(1)
   expect(messages).toHaveLength(5)
   expect(nudgeReminders(messages)).toHaveLength(0)
@@ -2470,41 +2577,163 @@ test("nudge hook with an unreadable todo path logs and skips without failing the
   const messages: NudgeHookMessages = nudgeHookHistory(4)
   const event: SessionContext = sessionContext([], bothTodoTools(), messages)
   const captured = captureConsoleLog()
-  await runPluginWithConfig(host, nudgeHookConfig("soft", 5), host.dispatchContext(event))
-  captured.restore()
+  try {
+    await runPluginWithConfig(host, nudgeHookConfig("soft", 1), host.dispatchContext(event))
+  } finally {
+    captured.restore()
+  }
   expect(event.system).toHaveLength(1)
   expect(messages).toHaveLength(5)
   expect(nudgeReminders(messages)).toHaveLength(0)
   expect(captured.lines.join("\n")).toContain("Todo reminder skipped for ses_hook:")
 })
 
-test("nudge hook skipped soft delivery leaves zero reminders and is not retried next index", async (): Promise<void> => {
+test("nudge hook with a malformed nudge file logs and skips without failing the model request", async (): Promise<void> => {
   const directory: string = await temporary()
   const host: TodoHost = nudgeHookHost(directory)
-  const config: TodoConfig = nudgeHookConfig("soft", 5)
+  const sessionPath: string = join(directory, ".agents", "sessions", "ses_hook")
+  await mkdir(sessionPath, { recursive: true })
+  const path: string = join(sessionPath, "nudge.json")
+  await writeFile(path, "{not json", "utf8")
+  const messages: NudgeHookMessages = nudgeHookHistory(4)
+  const event: SessionContext = sessionContext([], bothTodoTools(), messages)
+  const captured = captureConsoleLog()
+  try {
+    await runPluginWithConfig(host, nudgeHookConfig("soft", 1), host.dispatchContext(event))
+  } finally {
+    captured.restore()
+  }
+  expect(event.system).toHaveLength(1)
+  expect(messages).toHaveLength(5)
+  expect(nudgeReminders(messages)).toHaveLength(0)
+  expect(captured.lines.join("\n")).toContain("Todo reminder skipped for ses_hook:")
+  expect(captured.lines.join("\n")).toContain("Invalid nudge state")
+  expect(await readFile(path, "utf8")).toBe("{not json")
+})
+
+test("todoread and its alias still succeed when nudge.json is corrupt", async (): Promise<void> => {
+  for (const name of ["todoread", "todo_read"] as const) {
+    const directory: string = await temporary()
+    const session: Session.Info = sessionInfo(directory, [baseAllow], "ses_hook")
+    const agent: Agent.Info = agentInfo([baseAllow])
+    const host: TodoHost = sessionHost(directory, session, agent)
+    const sessionPath: string = join(directory, ".agents", "sessions", "ses_hook")
+    await mkdir(sessionPath, { recursive: true })
+    await writeFile(join(sessionPath, "todo.txt"), "(A) Alpha\n", "utf8")
+    const path: string = join(sessionPath, "nudge.json")
+    await writeFile(path, "{not json", "utf8")
+    const context: Tool.Context = toolContext(session.id, agent.id)
+    const captured = captureConsoleLog()
+    try {
+      const outcome = await runPluginWithConfig(
+        host,
+        nudgeHookConfig("soft", 5),
+        callTool(host, name, {}, context),
+      )
+      const result = expectSuccess(outcome)
+      expect(snapshotOf(result).todos).toEqual(
+        Schema.decodeUnknownSync(Todos)([{
+          content: "Alpha",
+          status: "pending",
+          priority: "high",
+        }]),
+      )
+    } finally {
+      captured.restore()
+    }
+    expect(captured.lines.join("\n"), name).toContain("Todo read marker not saved for ses_hook:")
+    expect(await readFile(path, "utf8"), name).toBe("{not json")
+  }
+})
+
+type RpcRead = (
+  input: { readonly sessionID: Session.ID },
+  context: unknown,
+) => Effect.Effect<Snapshot, unknown>
+
+test("the registered RPC read returns the snapshot without touching the nudge cadence", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [baseAllow], "ses_hook")
+  const agent: Agent.Info = agentInfo([baseAllow])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const sessionPath: string = join(directory, ".agents", "sessions", "ses_hook")
+  await mkdir(sessionPath, { recursive: true })
+  await writeFile(join(sessionPath, "todo.txt"), "(A) Alpha\n", "utf8")
+  const path: string = join(sessionPath, "nudge.json")
+  const cadence = JSON.stringify({ request: 3, frame: "tail", readAt: 1, fireAt: 2, emitted: 1 })
+  await writeFile(path, cadence, "utf8")
+  const snapshot = await runPluginWithConfig(
+    host,
+    nudgeHookConfig("soft", 5),
+    Effect.gen(function*(): Effect.fn.Return<Snapshot, never> {
+      const handlers = host.rpcHandlers() as { readonly read: RpcRead }
+      return yield* handlers.read({ sessionID: session.id }, {}).pipe(
+        Effect.catch((error: unknown): Effect.Effect<never> =>
+          Effect.die(new Error(`RPC read failed: ${String(error)}`))
+        ),
+      )
+    }),
+  )
+  expect(snapshot.todos).toEqual(
+    Schema.decodeUnknownSync(Todos)([{ content: "Alpha", status: "pending", priority: "high" }]),
+  )
+  expect(snapshot.path).toBe(join(sessionPath, "todo.txt"))
+  expect(await readFile(path, "utf8")).toBe(cadence)
+})
+
+test("nudge hook records no emission when delivery is skipped", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const host: TodoHost = nudgeHookHost(directory)
+  const config: TodoConfig = nudgeHookConfig("soft", 1)
   const pending: NudgeHookMessages = nudgeHookHistory(4, true)
   const pendingEvent: SessionContext = sessionContext([], bothTodoTools(), pending)
   await runPluginWithConfig(host, config, host.dispatchContext(pendingEvent))
   expect(pending).toHaveLength(5)
   expect(nudgeReminders(pending)).toHaveLength(0)
-  const next: NudgeHookMessages = [
-    ...pending,
-    nudgeHookAssistant("later"),
-  ] as unknown as NudgeHookMessages
-  const nextEvent: SessionContext = sessionContext([], bothTodoTools(), next)
-  // Index 6 is off-interval, so this pins "no retry" only insofar as a
-  // retry-capable implementation would have fired here; later due points stay
-  // covered by the boundary tests above.
-  await runPluginWithConfig(host, config, host.dispatchContext(nextEvent))
-  expect(nudgeReminders(next)).toHaveLength(0)
+  expect(await readNudgeFile(directory)).toMatchObject({ request: 1, fireAt: 0, emitted: 0 })
+  await runPluginWithConfig(host, config, host.dispatchContext(pendingEvent))
+  expect(pending).toHaveLength(5)
+  expect(nudgeReminders(pending)).toHaveLength(0)
+  expect(await readNudgeFile(directory)).toMatchObject({ request: 1, fireAt: 0, emitted: 0 })
 })
 
-test("nudge hook same-request soft re-fire is byte-identical after strip-then-append", async (): Promise<void> => {
+test("nudge hook never resets the phase on a todowrite", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const session: Session.Info = sessionInfo(directory, [baseAllow], "ses_hook")
+  const agent: Agent.Info = agentInfo([baseAllow])
+  const host: TodoHost = sessionHost(directory, session, agent)
+  const config: TodoConfig = nudgeHookConfig("soft", 5)
+  const messages: NudgeHookMessages = nudgeHookHistory(4)
+  const event: SessionContext = sessionContext([], bothTodoTools(), messages)
+  const context: Tool.Context = toolContext(session.id, agent.id)
+  await runPluginWithConfig(host, config, host.dispatchContext(event))
+  const written = await runPluginWithConfig(
+    host,
+    config,
+    callTool(host, "todowrite", {
+      previous: [],
+      todos: [{ content: "Task", status: "pending", priority: "high" }],
+    }, context),
+  )
+  expectSuccess(written)
+  for (let index = 0; index < 3; index += 1) {
+    messages.push(nudgeHookAssistant(`later ${index}`))
+    await runPluginWithConfig(host, config, host.dispatchContext(event))
+    expect(nudgeReminders(messages), `request ${index + 2}`).toHaveLength(0)
+  }
+  messages.push(nudgeHookAssistant("due"))
+  await runPluginWithConfig(host, config, host.dispatchContext(event))
+  expect(nudgeReminders(messages)).toHaveLength(1)
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_5_1")
+  expect(await readNudgeFile(directory)).toMatchObject({ readAt: 0 })
+})
+
+test("nudge hook same-request re-fire reuses the emission id and is byte-identical", async (): Promise<void> => {
   const directory: string = await temporary()
   const host: TodoHost = nudgeHookHost(directory)
   const messages: NudgeHookMessages = nudgeHookHistory(4)
   const event: SessionContext = sessionContext([], bothTodoTools(), messages)
-  const config: TodoConfig = nudgeHookConfig("soft", 5)
+  const config: TodoConfig = nudgeHookConfig("soft", 1)
   await runPluginWithConfig(
     host,
     config,
@@ -2517,4 +2746,6 @@ test("nudge hook same-request soft re-fire is byte-identical after strip-then-ap
   )
   expect(messages).toHaveLength(6)
   expect(nudgeReminders(messages)).toHaveLength(1)
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_1_1")
+  expect(await readNudgeFile(directory)).toMatchObject({ request: 1, emitted: 1, fireAt: 1 })
 })

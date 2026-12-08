@@ -4,7 +4,16 @@ import type { Stats } from "node:fs"
 import { lstat, mkdir, readFile, realpath, rename, rm, writeFile } from "node:fs/promises"
 import { isAbsolute, join } from "node:path"
 import { setTimeout as delay } from "node:timers/promises"
-import { inProgressCount, SessionName, Snapshot, Todo, TodoError, Todos } from "./model.ts"
+import {
+  initialNudgeState,
+  inProgressCount,
+  NudgeState,
+  SessionName,
+  Snapshot,
+  Todo,
+  TodoError,
+  Todos,
+} from "./model.ts"
 import { type Document, parse, render } from "./todotxt.ts"
 
 export const SessionDirectory = Schema.Struct({
@@ -28,6 +37,18 @@ export interface TodoStore {
     todos: Todos,
     expected?: Todos,
   ) => Effect.Effect<WriteResult, TodoError>
+  /** Reads the persisted nudge cadence; a missing file yields `initialNudgeState`. */
+  readonly readNudge: (session: SessionDirectory) => Effect.Effect<NudgeState, TodoError>
+  /**
+   * Applies `update` to the persisted nudge cadence under the store lock.
+   *
+   * Read-modify-write is one acquisition, so concurrent hook and tool-handler
+   * updates cannot interleave. An unchanged state is not rewritten.
+   */
+  readonly updateNudge: (
+    session: SessionDirectory,
+    update: (state: NudgeState) => NudgeState,
+  ) => Effect.Effect<NudgeState, TodoError>
 }
 
 const sameTodos = (left: readonly Todo[], right: readonly Todo[]): boolean => {
@@ -141,6 +162,16 @@ const renameWithRetry = async (temporary: string, path: string): Promise<void> =
 const pathFor = (session: SessionDirectory): string =>
   join(session.directory, ".agents", "sessions", session.name, "todo.txt")
 
+const nudgePathFor = (session: SessionDirectory): string =>
+  join(session.directory, ".agents", "sessions", session.name, "nudge.json")
+
+const sameNudge = (left: NudgeState, right: NudgeState): boolean =>
+  left.request === right.request
+  && left.frame === right.frame
+  && left.readAt === right.readAt
+  && left.fireAt === right.fireAt
+  && left.emitted === right.emitted
+
 const requireDirectory = async (directory: string): Promise<void> => {
   const info: Stats = await lstat(directory)
   if (!info.isDirectory()) {
@@ -171,6 +202,43 @@ const load = Effect.fnUntraced(
     )
     const document: Document = yield* parse(file.text)
     return { ...document, exists: file.exists }
+  },
+)
+
+/**
+ * Loads the persisted nudge cadence.
+ *
+ * A missing file is normal (`initialNudgeState`); malformed content is an
+ * error so the caller can log and skip the reminder instead of silently
+ * resetting a cadence the user may be relying on. Never creates the file.
+ */
+const loadNudge = Effect.fnUntraced(
+  function*(path: string): Effect.fn.Return<NudgeState, TodoError> {
+    const text: string | undefined = yield* io(
+      `Cannot read ${path}`,
+      async (): Promise<string | undefined> => {
+        try {
+          const info: Stats = await lstat(path)
+          if (!info.isFile()) {
+            throw new Error("nudge.json must be a regular file")
+          }
+          return await readFile(path, "utf8")
+        } catch (error) {
+          if (missing(error)) return undefined
+          throw error
+        }
+      },
+    )
+    if (text === undefined) return initialNudgeState
+    return yield* Schema.decodeUnknownEffect(Schema.fromJsonString(NudgeState))(text).pipe(
+      Effect.mapError(
+        (error): TodoError =>
+          new TodoError({
+            message: `Invalid nudge state in ${path}: ${error.message}; `
+              + `delete ${path} to reset the reminder cadence`,
+          }),
+      ),
+    )
   },
 )
 
@@ -210,15 +278,16 @@ const ensureDirectory = Effect.fnUntraced(function*(
  * `maxInProgress` must be a non-negative safe integer. A limit of `0` disables
  * the check. Reads never enforce the limit, so lowering it cannot strand an
  * existing list. One lock per store instance serializes that instance's reads
- * and writes: replacing a file that an in-process reader still has open fails
- * on Windows. Separate instances (or processes) over the same directory are
- * not serialized, so `expected` is only checked against the list this write
- * loaded; if a competing instance has already replaced the file, the stale
- * list still conflicts, but true concurrent interleaving can let both writes
- * pass and the last rename wins. A reader in another instance can also make
- * the rename fail once `renameWithRetry` exhausts its budget, surfacing that
- * error. The semaphore is not reentrant, so `write` must use the internal
- * `load` and never `read`.
+ * and writes, including the nudge cadence in `nudge.json`: replacing a file
+ * that an in-process reader still has open fails on Windows. Separate
+ * instances (or processes) over the same directory are not serialized, so
+ * `expected` is only checked against the list this write loaded; if a
+ * competing instance has already replaced the file, the stale list still
+ * conflicts, but true concurrent interleaving can let both writes pass and the
+ * last rename wins. A reader in another instance can also make the rename fail
+ * once `renameWithRetry` exhausts its budget, surfacing that error. The
+ * semaphore is not reentrant, so `write`/`updateNudge` must use the internal
+ * `load`/`loadNudge` and never `read`/`readNudge`.
  */
 export const makeTodoStoreWithLimit = (maxInProgress: number): Effect.Effect<TodoStore> =>
   Effect.gen(function*(): Effect.fn.Return<TodoStore> {
@@ -282,7 +351,46 @@ export const makeTodoStoreWithLimit = (maxInProgress: number): Effect.Effect<Tod
           }),
         ),
       )
-    return { read, write }
+    const readNudge: TodoStore["readNudge"] = (
+      session: SessionDirectory,
+    ): Effect.Effect<NudgeState, TodoError> =>
+      lock.withPermit(
+        Effect.gen(function*(): Effect.fn.Return<NudgeState, TodoError> {
+          yield* checkDirectory(session)
+          return yield* loadNudge(nudgePathFor(session))
+        }),
+      )
+    const updateNudge: TodoStore["updateNudge"] = (
+      session: SessionDirectory,
+      update: (state: NudgeState) => NudgeState,
+    ): Effect.Effect<NudgeState, TodoError> =>
+      lock.withPermit(
+        Effect.uninterruptible(
+          Effect.gen(function*(): Effect.fn.Return<NudgeState, TodoError> {
+            const path: string = nudgePathFor(session)
+            yield* ensureDirectory(session)
+            const previous: NudgeState = yield* loadNudge(path)
+            const next: NudgeState = update(previous)
+            if (sameNudge(previous, next)) return next
+            const temporary: string = `${path}.${randomUUID()}.tmp`
+            yield* io(`Cannot write ${path}`, async (): Promise<void> => {
+              try {
+                await writeFile(temporary, JSON.stringify(next), {
+                  encoding: "utf8",
+                  mode: 0o600,
+                  flag: "wx",
+                })
+                await renameWithRetry(temporary, path)
+              } catch (error) {
+                await rm(temporary, { force: true })
+                throw error
+              }
+            })
+            return next
+          }),
+        ),
+      )
+    return { read, write, readNudge, updateNudge }
   })
 
 /** Default store: at most one todo may be `in_progress`. */

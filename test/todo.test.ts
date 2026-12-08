@@ -9,6 +9,7 @@ import {
   readdir,
   readFile,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises"
@@ -16,8 +17,10 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import {
   displayContent,
+  initialNudgeState,
   inProgressCount,
   isSubtask,
+  type NudgeState,
   type Snapshot,
   type Todo,
   type TodoError,
@@ -804,5 +807,144 @@ test.skipIf(process.platform !== "win32")(
     } finally {
       await chmod(path, 0o600)
     }
+  },
+)
+
+test("a missing nudge file reads as the initial state without creating anything", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_nudge_missing")
+  expect(await Effect.runPromise(store.readNudge(session))).toEqual(initialNudgeState)
+  expect(await readdir(directory)).toEqual([])
+  const path: string = join(directory, ".agents", "sessions", "ses_nudge_missing", "nudge.json")
+  expect(await pathExists(path)).toBe(false)
+})
+
+test("nudge state round-trips through nudge.json and composes across updates", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_nudge_roundtrip")
+  const path: string = join(directory, ".agents", "sessions", "ses_nudge_roundtrip", "nudge.json")
+  const written: NudgeState = await Effect.runPromise(
+    store.updateNudge(session, (state) => ({ ...state, request: 3, frame: "tail", readAt: 1 })),
+  )
+  expect(written).toEqual({ request: 3, frame: "tail", readAt: 1, fireAt: 0, emitted: 0 })
+  expect(JSON.parse(await readFile(path, "utf8"))).toEqual(written)
+  expect(await Effect.runPromise(store.readNudge(session))).toEqual(written)
+  const advanced: NudgeState = await Effect.runPromise(
+    store.updateNudge(session, (state) => ({
+      ...state,
+      request: state.request + 1,
+      emitted: state.emitted + 1,
+    })),
+  )
+  expect(advanced).toEqual({ request: 4, frame: "tail", readAt: 1, fireAt: 0, emitted: 1 })
+  expect(await Effect.runPromise(store.readNudge(session))).toEqual(advanced)
+})
+
+test("malformed nudge state fails reads and updates with the delete-to-reset hint", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_nudge_malformed")
+  const sessionPath: string = join(directory, ".agents", "sessions", "ses_nudge_malformed")
+  const path: string = join(sessionPath, "nudge.json")
+  await mkdir(sessionPath, { recursive: true })
+  for (const corrupt of ["{not json", `{"request": "three"}`]) {
+    await writeFile(path, corrupt, "utf8")
+    const readError: TodoError | undefined = await failureOf(store.readNudge(session))
+    expect(readError?._tag, corrupt).toBe("TodoError")
+    expect(readError?.message, corrupt).toStartWith(`Invalid nudge state in ${path}:`)
+    expect(readError?.message, corrupt).toEndWith(`delete ${path} to reset the reminder cadence`)
+    const updateError: TodoError | undefined = await failureOf(
+      store.updateNudge(session, (state) => state),
+    )
+    expect(updateError?._tag, corrupt).toBe("TodoError")
+    expect(updateError?.message, corrupt).toStartWith(`Invalid nudge state in ${path}:`)
+    expect(updateError?.message, corrupt).toEndWith(`delete ${path} to reset the reminder cadence`)
+    expect(await readFile(path, "utf8"), corrupt).toBe(corrupt)
+  }
+})
+
+test("an unchanged nudge update skips the rewrite", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_nudge_noop")
+  const sessionPath: string = join(directory, ".agents", "sessions", "ses_nudge_noop")
+  const path: string = join(sessionPath, "nudge.json")
+  const written: NudgeState = await Effect.runPromise(
+    store.updateNudge(session, (state) => ({ ...state, request: 2 })),
+  )
+  const before: { readonly inode: number; readonly modified: number } = await identity(path)
+  const same: NudgeState = await Effect.runPromise(store.updateNudge(session, (state) => state))
+  expect(same).toEqual(written)
+  expect(await identity(path)).toEqual(before)
+  expect(await readFile(path, "utf8")).toBe(JSON.stringify(written))
+  expect(await readdir(sessionPath)).toEqual(["nudge.json"])
+})
+
+test("a todo read leaves the persisted nudge cadence untouched", async (): Promise<void> => {
+  const directory: string = await temporary()
+  const store: TodoStore = await newStore()
+  const session: SessionDirectory = sessionDirectory(directory, "ses_nudge_read")
+  const sessionPath: string = join(directory, ".agents", "sessions", "ses_nudge_read")
+  const path: string = join(sessionPath, "nudge.json")
+  const cadence: NudgeState = await Effect.runPromise(
+    store.updateNudge(session, (state) => ({
+      ...state,
+      request: 3,
+      frame: "tail",
+      readAt: 1,
+      fireAt: 2,
+      emitted: 1,
+    })),
+  )
+  const before: { readonly inode: number; readonly modified: number } = await identity(path)
+  await Effect.runPromise(store.read(session))
+  expect(await Effect.runPromise(store.readNudge(session))).toEqual(cadence)
+  expect(await identity(path)).toEqual(before)
+})
+
+// POSIX file modes are not observable on Windows, so this runs on POSIX only.
+test.skipIf(process.platform === "win32")(
+  "nudge.json is created with owner-only permissions",
+  async (): Promise<void> => {
+    const directory: string = await temporary()
+    const store: TodoStore = await newStore()
+    const session: SessionDirectory = sessionDirectory(directory, "ses_nudge_mode")
+    const sessionPath: string = join(directory, ".agents", "sessions", "ses_nudge_mode")
+    const path: string = join(sessionPath, "nudge.json")
+    await Effect.runPromise(
+      store.updateNudge(session, (state) => ({ ...state, request: 1 })),
+    )
+    expect((await stat(path)).mode & 0o777).toBe(0o600)
+    expect((await stat(sessionPath)).mode & 0o777).toBe(0o700)
+  },
+)
+
+// File symlinks require Developer Mode/admin on Windows, so this runs on POSIX only.
+test.skipIf(process.platform === "win32")(
+  "readNudge and updateNudge reject a symlinked nudge file",
+  async (): Promise<void> => {
+    const directory: string = await temporary()
+    const outside: string = await temporary()
+    const store: TodoStore = await newStore()
+    const session: SessionDirectory = sessionDirectory(directory, "ses_nudge_link")
+    const sessionPath: string = join(directory, ".agents", "sessions", "ses_nudge_link")
+    const path: string = join(sessionPath, "nudge.json")
+    const outsidePath: string = join(outside, "outside.json")
+    await mkdir(sessionPath, { recursive: true })
+    await writeFile(outsidePath, `{"request": 9}`, "utf8")
+    await symlink(outsidePath, path)
+    const readError: TodoError | undefined = await failureOf(store.readNudge(session))
+    expect(readError?._tag).toBe("TodoError")
+    expect(readError?.message).toContain("must be a regular file")
+    const updateError: TodoError | undefined = await failureOf(
+      store.updateNudge(session, (state) => state),
+    )
+    expect(updateError?._tag).toBe("TodoError")
+    expect(updateError?.message).toContain("must be a regular file")
+    expect(JSON.parse(await readFile(outsidePath, "utf8"))).toEqual({ request: 9 })
+    expect((await lstat(path)).isSymbolicLink()).toBe(true)
+    expect(await readdir(sessionPath)).toEqual(["nudge.json"])
   },
 )

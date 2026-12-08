@@ -28,7 +28,7 @@ Add to `opencode.jsonc`:
 Reload OpenCode and reopen the TUI.
 
 - **Read and write** with `todoread` and `todowrite`, with conflict detection and change diffs. Each write passes `previous` — the last returned `todos` array unchanged (the whole `{ path, todos }` read result is also accepted) — so a stale update fails with a diagnosed conflict message and a re-read-and-retry remedy instead of silently dropping tasks. Every write reply ends with a labeled, copyable Next-`previous` block carrying the new list.
-- **Stay reminded** by an automatic TODO nudge: every Nth model request counted since the last todo read (including tool-loop steps) re-injects the stored list in-flight so long runs keep it current — a recent read delays the next reminder instead of triggering an immediate one. Soft mode appends a tail message (cheapest cache position); strong mode folds the reminder into your own turn. Nothing is persisted and the user never sees it.
+- **Stay reminded** by an automatic TODO nudge: every Nth model request counted since the last todo read (including tool-loop steps) re-injects the stored list in-flight so long runs keep it current — a recent read delays the next reminder instead of triggering an immediate one. The reminder is always its own separate message, never folded into your own turn, and carries flags that keep it out of context-compaction bookkeeping. Cadence is persisted per session (`.agents/sessions/<session-id>/nudge.json`), so retries never double-fire and compacted history never re-times reminders. The reminder itself is never written to the todo file and the user never sees it.
 - **Keep tasks in view** in the sidebar; open `/todos` for the full list.
 - **Own the file** at `.agents/sessions/<session-id>/todo.txt`.
 
@@ -61,18 +61,25 @@ installed from npm). It is not set through the `options` block above.
   `1` without touching `codeMode`.
 - `nudgeEnabled` (default `true`): when `false`, no automatic reminder is ever
   injected.
-- `nudgeForce` (default `"soft"`): `"soft"` appends a separate synthetic user
-  message at the tail (cheapest prompt-cache position); `"strong"` folds the
-  reminder into the last real user message instead. An invalid value is logged
-  and falls back to `"soft"`.
+- `nudgeForce` (default `"soft"`): both values deliver the reminder as a
+  separate synthetic user message at the tail (cheapest prompt-cache
+  position). `"strong"` is deprecated — it behaves as `"soft"` and logs a
+  warning; folding the reminder into the last real user message is no longer
+  supported. An invalid value is logged and falls back to `"soft"`.
 - `nudgeInterval` (default `5`): a reminder is delivered every Nth model
   request counted since the last todo read (`todoread` or the `todo.read` alias; tool-loop steps
-  and retries count, retries observe the same phase). With no read in history, counting
-  starts at the conversation start, matching the old every-Nth-request cadence. Reads
-  reset the phase; writes never do. Must be a positive safe integer; an invalid value is logged
-  and falls back to `5`. A read on an already-due request takes effect on the following
-  request. When the tail holds an unanswered assistant `tool-call`, a soft delivery skips
-  that request without shifting the cadence.
+  count, retries of the same request count once and reuse the same reminder).
+  The count is persisted per session (`.agents/sessions/<session-id>/nudge.json`),
+  not derived from visible messages, so compacted history never re-times
+  reminders. With no read yet, counting starts from the first observed
+  request. Reads reset the phase; writes and panel reads never do. Must be a
+  positive safe integer; an invalid value is logged and falls back to `5`. A
+  read on an already-due request takes effect on the following request. When
+  the tail holds an unanswered assistant `tool-call`, delivery skips that
+  request without shifting the cadence. When `nudgeEnabled` is `false`, no
+  nudge state is written. A malformed `nudge.json` is logged and skips the
+  reminder without failing the request or the read; the error names the file
+  to delete to reset the cadence.
 
 A missing file keeps all defaults. A malformed/unreadable file or an invalid
 `codeMode` is logged and falls back for the whole file (defaults `codeMode:

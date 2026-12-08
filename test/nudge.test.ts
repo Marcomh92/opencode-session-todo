@@ -1,13 +1,12 @@
 import type { SessionContext } from "@opencode/plugin/effect/session"
 import { expect, test } from "bun:test"
 import { Schema } from "effect"
-import { Todos } from "../src/model.ts"
+import { initialNudgeState, type NudgeState, Todos } from "../src/model.ts"
 import {
+  advanceNudgeRequest,
   deliverNudge,
-  injectSoftNudge,
-  injectStrongNudge,
-  modelRequestIndex,
   nudgeDue,
+  nudgeFrame,
   nudgeMessageId,
   todoNudgeText,
 } from "../src/nudge.ts"
@@ -25,59 +24,42 @@ const userMessage = (text: string): RequestMessage =>
 const assistantMessage = (text = "ack"): RequestMessage =>
   message({ role: "assistant", content: [{ type: "text", text }] })
 
+const identified = (role: "user" | "assistant", id: string, text = "text"): RequestMessage =>
+  message({ id, role, content: [{ type: "text", text }] })
+
+const flaggedPart = (text: string, flag: "ignored" | "synthetic"): ContentPart =>
+  ({ type: "text", text, [flag]: true }) as unknown as ContentPart
+
+const ownNudge = (id: string): RequestMessage =>
+  message({ id, role: "user", content: [{ type: "text", text: "old reminder" }] })
+
 const assistantToolCallMessage = (): RequestMessage =>
   message({
     role: "assistant",
     content: [{ type: "tool-call", id: "call_1", name: "todowrite", input: {} }],
   })
 
-const assistantReadCallMessage = (name = "todoread"): RequestMessage =>
-  message({
-    role: "assistant",
-    content: [{ type: "tool-call", id: "call_1", name, input: {} }],
-  })
+const flagsOf = (part: ContentPart): { readonly ignored?: unknown; readonly synthetic?: unknown } =>
+  part as unknown as { readonly ignored?: unknown; readonly synthetic?: unknown }
 
-const assistantMixedReadMessage = (): RequestMessage =>
-  message({
-    role: "assistant",
-    content: [
-      { type: "text", text: "checking the list" },
-      { type: "tool-call", id: "call_1", name: "todoread", input: {} },
-    ],
-  })
-
-const toolResultMessage = (text = "result"): RequestMessage =>
-  message({ role: "tool", content: [{ type: "text", text }] })
-
-const syntheticMessage = (id: string, text = "old reminder"): RequestMessage =>
-  message({ id, role: "user", content: [{ type: "text", text }] })
-
-const nudgePart = (text: string): ContentPart =>
-  ({ type: "text", text, metadata: { "session-todo-nudge": true } }) as unknown as ContentPart
-
-const historyWithAssistants = (count: number): Messages => {
-  const messages: RequestMessage[] = [userMessage("start")]
-  for (let index = 0; index < count; index += 1) {
-    messages.push(assistantMessage(`reply ${index}`))
-  }
-  return messages as unknown as Messages
-}
+const markerOf = (value: unknown): unknown =>
+  (value as { readonly metadata?: Record<string, unknown> }).metadata?.["session-todo-nudge"]
 
 const textOf = (part: ContentPart): string => part.type === "text" ? part.text : ""
 
 const textsOf = (current: RequestMessage): ReadonlyArray<string> => current.content.map(textOf)
 
-const taggedCount = (messages: Messages): number =>
-  messages.flatMap((current: RequestMessage): ReadonlyArray<ContentPart> => [...current.content])
-    .filter((part): boolean =>
-      part.type === "text" && part.metadata?.["session-todo-nudge"] === true
+const reminderIds = (messages: Messages): ReadonlyArray<string | undefined> =>
+  messages
+    .filter((current): boolean =>
+      current.id !== undefined && current.id.startsWith("msg_session_todo_nudge_")
     )
-    .length
+    .map((current): string | undefined => current.id)
 
-const syntheticCount = (messages: Messages): number =>
-  messages.filter((current): boolean =>
-    current.id !== undefined && current.id.startsWith("msg_session_todo_nudge_")
-  ).length
+const nudgeState = (overrides: Partial<NudgeState> = {}): NudgeState => ({
+  ...initialNudgeState,
+  ...overrides,
+})
 
 const sampleTodos: Todos = Schema.decodeUnknownSync(Todos)([
   { content: "Alpha", status: "pending", priority: "high" },
@@ -163,311 +145,272 @@ test("todoNudgeText marks the reminder as plugin speech, not user speech", (): v
   expect(text).toContain("keep it synchronized")
 })
 
-test("modelRequestIndex with no history is the first request", (): void => {
-  expect(modelRequestIndex([] as unknown as Messages)).toBe(1)
+test("nudgeFrame with an empty history has no frame", (): void => {
+  expect(nudgeFrame([] as unknown as Messages)).toBe("")
 })
 
-test("modelRequestIndex with user messages only stays on the first request", (): void => {
-  const messages: Messages = [userMessage("one"), userMessage("two")] as unknown as Messages
-  expect(modelRequestIndex(messages)).toBe(1)
-})
-
-test("modelRequestIndex counts assistant messages and ignores tool messages", (): void => {
+test("nudgeFrame returns the tail message id", (): void => {
   const messages: Messages = [
-    userMessage("start"),
-    assistantMessage("first"),
-    message({ role: "tool", content: [{ type: "text", text: "result" }] }),
-    assistantMessage("second"),
+    identified("user", "u1"),
+    identified("assistant", "a1"),
   ] as unknown as Messages
-  expect(modelRequestIndex(messages)).toBe(3)
+  expect(nudgeFrame(messages)).toBe("a1")
 })
 
-test("modelRequestIndex ignores synthetic user messages", (): void => {
+test("nudgeFrame depends only on the tail, never on earlier messages", (): void => {
+  const tail: RequestMessage = identified("assistant", "tail")
+  const first: Messages = [identified("user", "a"), tail] as unknown as Messages
+  const second: Messages = [
+    identified("assistant", "b"),
+    identified("user", "c"),
+    tail,
+  ] as unknown as Messages
+  expect(nudgeFrame(first)).toBe("tail")
+  expect(nudgeFrame(second)).toBe("tail")
+})
+
+test("nudgeFrame falls back to role and content when the tail has no id", (): void => {
+  const tail: RequestMessage = userMessage("hello")
+  const messages: Messages = [identified("user", "u1"), tail] as unknown as Messages
+  expect(nudgeFrame(messages)).toBe(`user:${JSON.stringify(tail.content)}`)
+})
+
+test("nudgeFrame skips our own reminder prefix at the tail", (): void => {
   const messages: Messages = [
-    userMessage("start"),
-    syntheticMessage("msg_session_todo_nudge_ses_1"),
-    assistantMessage("reply"),
-    syntheticMessage("msg_session_todo_nudge_ses_2"),
+    identified("user", "real"),
+    ownNudge("msg_session_todo_nudge_ses_hook_5_1"),
   ] as unknown as Messages
-  expect(modelRequestIndex(messages)).toBe(2)
+  expect(nudgeFrame(messages)).toBe("real")
 })
 
-test("nudgeDue fires exactly on interval boundaries", (): void => {
-  const settings = { force: "soft" as const, interval: 5 }
-  expect(nudgeDue(settings, historyWithAssistants(0))).toBe(false)
-  expect(nudgeDue(settings, historyWithAssistants(4))).toBe(true)
-  expect(nudgeDue(settings, historyWithAssistants(9))).toBe(true)
+test("nudgeFrame skips message-level ignored and synthetic flags", (): void => {
+  const tail: RequestMessage = identified("assistant", "real")
+  for (const flag of ["ignored", "synthetic"] as const) {
+    const flagged: RequestMessage = message({
+      role: "user",
+      [flag]: true,
+      content: [{ type: "text", text: "compress machinery" }],
+    })
+    const messages: Messages = [tail, flagged] as unknown as Messages
+    expect(nudgeFrame(messages), flag).toBe("real")
+  }
 })
 
-test("nudgeDue stays quiet between boundaries", (): void => {
-  const settings = { force: "soft" as const, interval: 5 }
-  expect(nudgeDue(settings, historyWithAssistants(1))).toBe(false)
-  expect(nudgeDue(settings, historyWithAssistants(3))).toBe(false)
-  expect(nudgeDue(settings, historyWithAssistants(5))).toBe(false)
+test("nudgeFrame skips a message whose every part is a flagged text part", (): void => {
+  const tail: RequestMessage = identified("assistant", "real")
+  const allFlagged: RequestMessage = message({
+    role: "user",
+    content: [flaggedPart("one", "ignored"), flaggedPart("two", "synthetic")],
+  })
+  const messages: Messages = [tail, allFlagged] as unknown as Messages
+  expect(nudgeFrame(messages)).toBe("real")
 })
 
-test("nudgeDue with an interval of 1 fires on every request", (): void => {
-  const settings = { force: "soft" as const, interval: 1 }
-  expect(nudgeDue(settings, historyWithAssistants(0))).toBe(true)
-  expect(nudgeDue(settings, historyWithAssistants(3))).toBe(true)
+test("nudgeFrame keeps a message with only some flagged text parts", (): void => {
+  const messages: Messages = [
+    identified("assistant", "earlier"),
+    message({
+      id: "mixed",
+      role: "user",
+      content: [{ type: "text", text: "plain" }, flaggedPart("flagged", "ignored")],
+    }),
+  ] as unknown as Messages
+  expect(nudgeFrame(messages)).toBe("mixed")
+})
+
+test("nudgeFrame keeps a message with an empty content array", (): void => {
+  const messages: Messages = [
+    identified("assistant", "earlier"),
+    message({ id: "empty", role: "user", content: [] }),
+  ] as unknown as Messages
+  expect(nudgeFrame(messages)).toBe("empty")
+})
+
+test("nudgeFrame with only excluded messages has no frame", (): void => {
+  const own: Messages = [
+    ownNudge("msg_session_todo_nudge_ses_hook_5_1"),
+    ownNudge("msg_session_todo_nudge_ses_hook_5_2"),
+  ] as unknown as Messages
+  expect(nudgeFrame(own)).toBe("")
+  const flagged: Messages = [
+    message({
+      role: "user",
+      ignored: true,
+      content: [{ type: "text", text: "hidden" }],
+    }),
+  ] as unknown as Messages
+  expect(nudgeFrame(flagged)).toBe("")
+})
+
+test("advanceNudgeRequest with an unchanged frame returns the identical state", (): void => {
+  const state: NudgeState = nudgeState({ request: 4, frame: "tail", readAt: 1, emitted: 2 })
+  const messages: Messages = [
+    identified("user", "u1"),
+    identified("assistant", "tail"),
+  ] as unknown as Messages
+  expect(advanceNudgeRequest(state, messages)).toBe(state)
+})
+
+test("advanceNudgeRequest with a new frame advances the request and records the frame", (): void => {
+  const state: NudgeState = nudgeState({
+    request: 4,
+    frame: "old",
+    readAt: 2,
+    fireAt: 1,
+    emitted: 1,
+  })
+  const messages: Messages = [identified("assistant", "new")] as unknown as Messages
+  const next: NudgeState = advanceNudgeRequest(state, messages)
+  expect(next).not.toBe(state)
+  expect(next).toEqual({ request: 5, frame: "new", readAt: 2, fireAt: 1, emitted: 1 })
+})
+
+test("advanceNudgeRequest advances once from the initial state on the first observation", (): void => {
+  const messages: Messages = [identified("user", "u1")] as unknown as Messages
+  expect(advanceNudgeRequest(initialNudgeState, messages)).toEqual({
+    ...initialNudgeState,
+    request: 1,
+    frame: "u1",
+  })
+})
+
+test("advanceNudgeRequest advances once from the initial state even with an empty history", (): void => {
+  const next: NudgeState = advanceNudgeRequest(initialNudgeState, [] as unknown as Messages)
+  expect(next).toEqual({ ...initialNudgeState, request: 1, frame: "" })
+})
+
+test("advanceNudgeRequest treats a retry past our own reminder as the same request", (): void => {
+  const state: NudgeState = nudgeState({ request: 2, frame: "a1", emitted: 1 })
+  const messages: Messages = [
+    identified("user", "u1"),
+    identified("assistant", "a1"),
+    ownNudge("msg_session_todo_nudge_ses_hook_2_1"),
+  ] as unknown as Messages
+  expect(advanceNudgeRequest(state, messages)).toBe(state)
 })
 
 test("nudgeDue never fires for a non-positive interval", (): void => {
-  expect(nudgeDue({ force: "soft", interval: 0 }, historyWithAssistants(4))).toBe(false)
-  expect(nudgeDue({ force: "soft", interval: -5 }, historyWithAssistants(4))).toBe(false)
-  expect(nudgeDue({ force: "strong", interval: 0 }, historyWithAssistants(0))).toBe(false)
+  expect(nudgeDue(nudgeState({ request: 5 }), 0)).toBe(false)
+  expect(nudgeDue(nudgeState({ request: 5 }), -5)).toBe(false)
+  expect(nudgeDue(nudgeState({ request: 1, readAt: 0 }), 0)).toBe(false)
 })
 
-test("nudgeDue with an empty history is due only for an interval of 1", (): void => {
-  expect(nudgeDue({ force: "soft", interval: 5 }, [] as unknown as Messages)).toBe(false)
-  expect(nudgeDue({ force: "soft", interval: 1 }, [] as unknown as Messages)).toBe(true)
+test("nudgeDue never fires before the first observed request", (): void => {
+  expect(nudgeDue(initialNudgeState, 1)).toBe(false)
+  expect(nudgeDue(initialNudgeState, 5)).toBe(false)
 })
 
-test("nudgeDue restarts the phase after a todoread instead of firing at the absolute multiple", (): void => {
-  const settings = { force: "soft" as const, interval: 5 }
-  const messages: Messages = [
-    userMessage("start"),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
-    assistantReadCallMessage(),
-  ] as unknown as Messages
-  expect(nudgeDue(settings, messages)).toBe(false)
+test("nudgeDue never fires on the request in which a read ran", (): void => {
+  expect(nudgeDue(nudgeState({ request: 3, readAt: 3 }), 1)).toBe(false)
+  expect(nudgeDue(nudgeState({ request: 5, readAt: 5 }), 5)).toBe(false)
 })
 
-test("nudgeDue fires at the relative due point after a read", (): void => {
-  const settings = { force: "soft" as const, interval: 5 }
-  const messages: Messages = [
-    userMessage("start"),
-    assistantReadCallMessage(),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
-    assistantMessage("four"),
-  ] as unknown as Messages
-  expect(nudgeDue(settings, messages)).toBe(true)
+test("nudgeDue fires exactly on interval multiples since the last read", (): void => {
+  expect(nudgeDue(nudgeState({ request: 5, readAt: 0 }), 5)).toBe(true)
+  expect(nudgeDue(nudgeState({ request: 6, readAt: 1 }), 5)).toBe(true)
+  expect(nudgeDue(nudgeState({ request: 3, readAt: 0 }), 1)).toBe(true)
+  expect(nudgeDue(nudgeState({ request: 4, readAt: 3 }), 1)).toBe(true)
 })
 
-test("nudgeDue stays quiet before the relative due point after a read", (): void => {
-  const settings = { force: "soft" as const, interval: 5 }
-  const messages: Messages = [
-    userMessage("start"),
-    assistantReadCallMessage(),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
-  ] as unknown as Messages
-  expect(nudgeDue(settings, messages)).toBe(false)
+test("nudgeDue stays quiet between interval multiples", (): void => {
+  expect(nudgeDue(nudgeState({ request: 4, readAt: 0 }), 5)).toBe(false)
+  expect(nudgeDue(nudgeState({ request: 7, readAt: 1 }), 5)).toBe(false)
+  expect(nudgeDue(nudgeState({ request: 2, readAt: 1 }), 5)).toBe(false)
+  expect(nudgeDue(nudgeState({ request: 2, readAt: 5 }), 1)).toBe(false)
 })
 
-test("nudgeDue treats the todo.read alias exactly like todoread", (): void => {
-  const due: Messages = [
-    userMessage("start"),
-    assistantReadCallMessage("todo.read"),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
-    assistantMessage("four"),
-  ] as unknown as Messages
-  expect(nudgeDue({ force: "soft", interval: 5 }, due)).toBe(true)
-  const reset: Messages = [
-    userMessage("start"),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
-    assistantReadCallMessage("todo.read"),
-  ] as unknown as Messages
-  expect(nudgeDue({ force: "soft", interval: 5 }, reset)).toBe(false)
+test("nudgeMessageId encodes the session, request, and emission in one id", (): void => {
+  expect(nudgeMessageId("ses_hook", 5, 1)).toBe("msg_session_todo_nudge_ses_hook_5_1")
+  expect(nudgeMessageId("ses_hook", 5, 1)).toStartWith("msg_session_todo_nudge_")
 })
 
-test("nudgeDue measures from the latest read when several exist", (): void => {
-  const messages: Messages = [
-    userMessage("start"),
-    assistantReadCallMessage(),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
-    assistantMessage("four"),
-    assistantMessage("five"),
-    assistantReadCallMessage(),
-    assistantMessage("six"),
-    assistantMessage("seven"),
-    assistantMessage("eight"),
-  ] as unknown as Messages
-  expect(nudgeDue({ force: "soft", interval: 4 }, messages)).toBe(true)
-  expect(nudgeDue({ force: "soft", interval: 10 }, messages)).toBe(false)
+test("nudgeMessageId sanitizes unsafe session characters but keeps dashes and underscores", (): void => {
+  expect(nudgeMessageId("ses hook/1", 5, 1)).toBe("msg_session_todo_nudge_ses_hook_1_5_1")
+  expect(nudgeMessageId("ses-hook_2", 5, 1)).toBe("msg_session_todo_nudge_ses-hook_2_5_1")
 })
 
-test("nudgeDue resets when the read shares a multi-part assistant message with text", (): void => {
-  const settings = { force: "soft" as const, interval: 5 }
-  const reset: Messages = [
-    userMessage("start"),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
-    assistantMixedReadMessage(),
-  ] as unknown as Messages
-  expect(nudgeDue(settings, reset)).toBe(false)
-  const due: Messages = [
-    ...reset,
-    assistantMessage("four"),
-    assistantMessage("five"),
-    assistantMessage("six"),
-    assistantMessage("seven"),
-  ] as unknown as Messages
-  expect(nudgeDue(settings, due)).toBe(true)
+test("nudgeMessageId separates every request and every emission", (): void => {
+  const first: string = nudgeMessageId("ses_hook", 5, 1)
+  expect(nudgeMessageId("ses_hook", 5, 1)).toBe(first)
+  expect(nudgeMessageId("ses_hook", 5, 2)).not.toBe(first)
+  expect(nudgeMessageId("ses_hook", 6, 1)).not.toBe(first)
+  expect(nudgeMessageId("other", 5, 1)).not.toBe(first)
 })
 
-test("nudgeDue finds a read that is not the first tool-call of an assistant message", (): void => {
-  const settings = { force: "soft" as const, interval: 5 }
-  const messages: Messages = [
-    userMessage("start"),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
-    message({
-      role: "assistant",
-      content: [
-        { type: "tool-call", id: "call_1", name: "todowrite", input: {} },
-        { type: "tool-call", id: "call_2", name: "todoread", input: {} },
-      ],
-    }),
-  ] as unknown as Messages
-  expect(nudgeDue(settings, messages)).toBe(false)
-})
-
-test("nudgeDue skips user and tool messages when counting the phase", (): void => {
-  const messages: Messages = [
-    userMessage("start"),
-    assistantReadCallMessage(),
-    userMessage("follow-up"),
-    userMessage("another turn"),
-    toolResultMessage(),
-    assistantMessage("one"),
-    userMessage("interruption"),
-    toolResultMessage("more output"),
-  ] as unknown as Messages
-  expect(nudgeDue({ force: "soft", interval: 2 }, messages)).toBe(true)
-  expect(nudgeDue({ force: "soft", interval: 5 }, messages)).toBe(false)
-})
-
-test("nudgeDue does not reset on a todowrite call", (): void => {
-  const messages: Messages = [
-    userMessage("start"),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantToolCallMessage(),
-    assistantMessage("three"),
-  ] as unknown as Messages
-  expect(nudgeDue({ force: "soft", interval: 5 }, messages)).toBe(true)
-})
-
-test("nudgeDue ignores lookalike tool names that are not a todo read", (): void => {
-  const names: ReadonlyArray<string> = [
-    "TodoRead",
-    "TODOREAD",
-    "todoread ",
-    " todo.read",
-    "todo_read",
-    "todo.write",
-    "todowrite",
-  ]
-  for (const name of names) {
-    const messages: Messages = [
-      userMessage("start"),
-      assistantMessage("one"),
-      assistantMessage("two"),
-      assistantReadCallMessage(name),
-      assistantMessage("three"),
-    ] as unknown as Messages
-    expect(nudgeDue({ force: "soft", interval: 5 }, messages), name).toBe(true)
-  }
-})
-
-test("nudgeDue with an interval of 1 fires on every request of a phase", (): void => {
-  const settings = { force: "soft" as const, interval: 1 }
-  const atRead: Messages = [
-    userMessage("start"),
-    assistantReadCallMessage(),
-  ] as unknown as Messages
-  expect(nudgeDue(settings, atRead)).toBe(true)
-  const later: Messages = [...atRead, assistantMessage("one")] as unknown as Messages
-  expect(nudgeDue(settings, later)).toBe(true)
-})
-
-test("nudgeDue never fires for a non-positive interval, even at a relative boundary", (): void => {
-  const messages: Messages = [
-    userMessage("start"),
-    assistantReadCallMessage(),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
-    assistantMessage("four"),
-  ] as unknown as Messages
-  expect(nudgeDue({ force: "soft", interval: 0 }, messages)).toBe(false)
-  expect(nudgeDue({ force: "strong", interval: -5 }, messages)).toBe(false)
-})
-
-test("nudgeDue stays correct with a large history and a read near the tail", (): void => {
-  const messages: RequestMessage[] = [userMessage("start")]
-  for (let index = 0; index < 2990; index += 1) {
-    messages.push(assistantMessage(`old ${index}`))
-  }
-  messages.push(assistantReadCallMessage())
-  for (let index = 0; index < 9; index += 1) {
-    messages.push(assistantMessage(`new ${index}`))
-  }
-  const history: Messages = messages as unknown as Messages
-  expect(nudgeDue({ force: "soft", interval: 5 }, history)).toBe(true)
-  expect(nudgeDue({ force: "soft", interval: 10 }, history)).toBe(true)
-  expect(nudgeDue({ force: "soft", interval: 3 }, history)).toBe(false)
-})
-
-test("nudgeMessageId is deterministic for one session and request", (): void => {
-  expect(nudgeMessageId("ses_hook", 5)).toBe(nudgeMessageId("ses_hook", 5))
-  expect(nudgeMessageId("ses_hook", 5)).toStartWith("msg_session_todo_nudge_")
-  expect(nudgeMessageId("ses_hook", 5)).toContain("ses_hook")
-  expect(nudgeMessageId("ses_hook", 5)).toContain("_5")
-})
-
-test("nudgeMessageId sanitizes unsafe session characters and separates requests", (): void => {
-  expect(nudgeMessageId("ses hook/1", 5)).toBe("msg_session_todo_nudge_ses_hook_1_5")
-  expect(nudgeMessageId("ses_hook", 5)).not.toBe(nudgeMessageId("ses_hook", 10))
-  expect(nudgeMessageId("ses_hook", 5)).not.toBe(nudgeMessageId("other", 5))
-})
-
-test("injectSoftNudge appends a synthetic user message at the tail", (): void => {
+test("deliverNudge appends a separate flagged user message and reports success", (): void => {
   const messages: Messages = [userMessage("start")] as unknown as Messages
-  injectSoftNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5")
+  const text: string = todoNudgeText(sampleTodos)
+  const delivered: boolean = deliverNudge(messages, text, "msg_session_todo_nudge_ses_hook_5_1")
+  expect(delivered).toBe(true)
   expect(messages).toHaveLength(2)
   const last: RequestMessage | undefined = messages.at(-1)
   expect(last?.role).toBe("user")
-  expect(last?.id).toBe("msg_session_todo_nudge_ses_hook_5")
-  expect(textsOf(last as RequestMessage)).toEqual(["reminder"])
+  expect(last?.id).toBe("msg_session_todo_nudge_ses_hook_5_1")
+  expect(markerOf(last)).toBe(true)
+  expect(last?.content).toHaveLength(1)
+  const part: ContentPart | undefined = last?.content.at(0)
+  expect(part?.type).toBe("text")
+  expect(textOf(part as ContentPart)).toBe(text)
+  expect(textOf(part as ContentPart)).toContain("<session-todo-nudge>")
+  expect(flagsOf(part as ContentPart).ignored).toBe(true)
+  expect(flagsOf(part as ContentPart).synthetic).toBe(true)
+  expect(markerOf(part)).toBe(true)
 })
 
-test("injectSoftNudge re-fire replaces the same id in place without duplicating", (): void => {
+test("deliverNudge appends to an empty history", (): void => {
+  const messages: Messages = [] as unknown as Messages
+  expect(deliverNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_1_1")).toBe(true)
+  expect(messages).toHaveLength(1)
+  expect(messages.at(0)?.role).toBe("user")
+  expect(messages.at(0)?.id).toBe("msg_session_todo_nudge_ses_hook_1_1")
+  expect(textsOf(messages.at(0) as RequestMessage)).toEqual(["reminder"])
+})
+
+test("deliverNudge strips every stale own-prefix message before appending", (): void => {
+  const messages: Messages = [
+    userMessage("start"),
+    ownNudge("msg_session_todo_nudge_ses_hook_5_1"),
+    assistantMessage("reply"),
+    ownNudge("msg_session_todo_nudge_ses_hook_5_2"),
+  ] as unknown as Messages
+  const delivered: boolean = deliverNudge(messages, "fresh", "msg_session_todo_nudge_ses_hook_6_1")
+  expect(delivered).toBe(true)
+  expect(reminderIds(messages)).toEqual(["msg_session_todo_nudge_ses_hook_6_1"])
+  expect(messages).toHaveLength(3)
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_6_1")
+  expect(textsOf(messages.at(-1) as RequestMessage)).toEqual(["fresh"])
+})
+
+test("deliverNudge leaves real user messages untouched while stripping", (): void => {
+  const messages: Messages = [
+    userMessage("turn"),
+    ownNudge("msg_session_todo_nudge_ses_hook_5_1"),
+  ] as unknown as Messages
+  expect(deliverNudge(messages, "fresh", "msg_session_todo_nudge_ses_hook_6_1")).toBe(true)
+  expect(textsOf(messages[0] as RequestMessage)).toEqual(["turn"])
+  expect(reminderIds(messages)).toEqual(["msg_session_todo_nudge_ses_hook_6_1"])
+})
+
+test("a same-id re-delivery is byte-identical after strip-then-append", (): void => {
   const messages: Messages = [userMessage("start")] as unknown as Messages
-  injectSoftNudge(messages, "first", "msg_session_todo_nudge_ses_hook_5")
-  injectSoftNudge(messages, "second", "msg_session_todo_nudge_ses_hook_5")
-  expect(messages).toHaveLength(2)
-  expect(textsOf(messages.at(-1) as RequestMessage)).toEqual(["second"])
-  expect(messages.filter((current): boolean => current.id === "msg_session_todo_nudge_ses_hook_5"))
-    .toHaveLength(1)
+  deliverNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5_1")
+  const first: string = JSON.stringify(messages)
+  expect(deliverNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5_1")).toBe(true)
+  expect(JSON.stringify(messages)).toBe(first)
+  expect(reminderIds(messages)).toHaveLength(1)
 })
 
-test("injectSoftNudge skips when the last message holds a pending tool call", (): void => {
+test("deliverNudge skips when the last message holds a pending tool call", (): void => {
   const messages: Messages = [
     userMessage("start"),
     assistantToolCallMessage(),
   ] as unknown as Messages
-  injectSoftNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5")
+  expect(deliverNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5_1")).toBe(false)
   expect(messages).toHaveLength(2)
-  expect(syntheticCount(messages)).toBe(0)
-  expect(taggedCount(messages)).toBe(0)
+  expect(reminderIds(messages)).toHaveLength(0)
 })
 
-test("injectSoftNudge skips when the tool call shares the assistant message with text", (): void => {
+test("deliverNudge skips when the tool call shares the assistant message with text", (): void => {
   const pending: RequestMessage = message({
     role: "assistant",
     content: [
@@ -476,168 +419,24 @@ test("injectSoftNudge skips when the tool call shares the assistant message with
     ],
   })
   const messages: Messages = [userMessage("start"), pending] as unknown as Messages
-  injectSoftNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5")
-  expect(messages).toHaveLength(2)
-  expect(syntheticCount(messages)).toBe(0)
-  expect(taggedCount(messages)).toBe(0)
+  expect(deliverNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5_1")).toBe(false)
+  expect(reminderIds(messages)).toHaveLength(0)
 })
 
-test("injectSoftNudge still appends after an assistant message without a tool call", (): void => {
-  const messages: Messages = [userMessage("start"), assistantMessage("done")] as unknown as Messages
-  injectSoftNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5")
-  expect(messages).toHaveLength(3)
-  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_5")
-})
-
-test("injectSoftNudge appends to an empty history", (): void => {
-  const messages: Messages = [] as unknown as Messages
-  injectSoftNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_1")
-  expect(messages).toHaveLength(1)
-  expect(messages.at(0)?.role).toBe("user")
-  expect(messages.at(0)?.id).toBe("msg_session_todo_nudge_ses_hook_1")
-  expect(textsOf(messages.at(0) as RequestMessage)).toEqual(["reminder"])
-})
-
-test("injectStrongNudge folds a tagged part into the last real user message", (): void => {
-  const messages: Messages = [userMessage("do work"), assistantMessage()] as unknown as Messages
-  injectStrongNudge(messages, "reminder")
-  expect(messages).toHaveLength(2)
-  const target: RequestMessage = messages[0] as RequestMessage
-  expect(target.content).toHaveLength(2)
-  expect(textOf(target.content[0] as ContentPart)).toBe("do work")
-  expect(textOf(target.content[1] as ContentPart)).toBe("reminder")
-  const part = target.content[1] as ContentPart
-  if (part.type !== "text") throw new Error("Expected the injected part to be text")
-  expect(part.metadata?.["session-todo-nudge"]).toBe(true)
-})
-
-test("injectStrongNudge re-fire replaces the tagged part without stacking", (): void => {
-  const messages: Messages = [userMessage("do work")] as unknown as Messages
-  injectStrongNudge(messages, "first")
-  injectStrongNudge(messages, "second")
-  const target: RequestMessage = messages[0] as RequestMessage
-  expect(target.content).toHaveLength(2)
-  expect(textsOf(target)).toEqual(["do work", "second"])
-  expect(taggedCount(messages)).toBe(1)
-})
-
-test("injectStrongNudge without a real user message is a no-op", (): void => {
-  const empty: Messages = [] as unknown as Messages
-  injectStrongNudge(empty, "reminder")
-  expect(empty).toHaveLength(0)
-  const assistants: Messages = [assistantMessage()] as unknown as Messages
-  injectStrongNudge(assistants, "reminder")
-  expect(assistants).toHaveLength(1)
-  expect(taggedCount(assistants)).toBe(0)
-})
-
-test("injectStrongNudge never targets a synthetic user message", (): void => {
-  const messages: Messages = [
-    userMessage("real turn"),
-    syntheticMessage("msg_session_todo_nudge_ses_hook_5", "synthetic"),
-  ] as unknown as Messages
-  injectStrongNudge(messages, "reminder")
-  expect(textsOf(messages[1] as RequestMessage)).toEqual(["synthetic"])
-  expect(textsOf(messages[0] as RequestMessage)).toEqual(["real turn", "reminder"])
-  expect(taggedCount(messages)).toBe(1)
-})
-
-test("injectStrongNudge keeps the original user parts ahead of the reminder", (): void => {
-  const messages: Messages = [
-    message({
-      role: "user",
-      content: [{ type: "text", text: "one" }, { type: "text", text: "two" }],
-    }),
-  ] as unknown as Messages
-  injectStrongNudge(messages, "reminder")
-  expect(textsOf(messages[0] as RequestMessage)).toEqual(["one", "two", "reminder"])
-})
-
-test("deliverNudge in soft mode appends a deterministic synthetic message", (): void => {
-  const messages: Messages = historyWithAssistants(4)
-  deliverNudge(messages, "reminder", "soft", { sessionID: "ses_hook", requestIndex: 5 })
-  expect(messages).toHaveLength(6)
-  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_5")
-  expect(messages.at(-1)?.role).toBe("user")
-  expect(textsOf(messages.at(-1) as RequestMessage)).toEqual(["reminder"])
-})
-
-test("deliverNudge in strong mode folds the reminder into the last user message", (): void => {
-  const messages: Messages = historyWithAssistants(4)
-  deliverNudge(messages, "reminder", "strong", { sessionID: "ses_hook", requestIndex: 5 })
-  expect(messages).toHaveLength(5)
-  expect(syntheticCount(messages)).toBe(0)
-  expect(taggedCount(messages)).toBe(1)
-  expect(textsOf(messages[0] as RequestMessage)).toEqual(["start", "reminder"])
-})
-
-test("deliverNudge strips a stale synthetic message before a soft re-delivery", (): void => {
+test("deliverNudge strips a stale reminder even when the fresh delivery is skipped", (): void => {
   const messages: Messages = [
     userMessage("start"),
-    syntheticMessage("msg_session_todo_nudge_ses_hook_5", "stale"),
-  ] as unknown as Messages
-  deliverNudge(messages, "fresh", "soft", { sessionID: "ses_hook", requestIndex: 10 })
-  expect(syntheticCount(messages)).toBe(1)
-  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_10")
-  expect(textsOf(messages.at(-1) as RequestMessage)).toEqual(["fresh"])
-})
-
-test("deliverNudge strips a stale tagged part from an older user message", (): void => {
-  const older: RequestMessage = message({
-    role: "user",
-    content: [{ type: "text", text: "older" }, nudgePart("stale")],
-  })
-  const messages: Messages = [older, userMessage("latest")] as unknown as Messages
-  deliverNudge(messages, "fresh", "strong", { sessionID: "ses_hook", requestIndex: 5 })
-  expect(textsOf(messages[0] as RequestMessage)).toEqual(["older"])
-  expect(textsOf(messages[1] as RequestMessage)).toEqual(["latest", "fresh"])
-  expect(taggedCount(messages)).toBe(1)
-})
-
-test("soft deliverNudge removes strong reminder parts from an earlier fire", (): void => {
-  const stale: RequestMessage = message({
-    role: "user",
-    content: [{ type: "text", text: "turn" }, nudgePart("stale")],
-  })
-  const messages: Messages = [stale] as unknown as Messages
-  deliverNudge(messages, "fresh", "soft", { sessionID: "ses_hook", requestIndex: 5 })
-  expect(taggedCount(messages)).toBe(0)
-  expect(syntheticCount(messages)).toBe(1)
-  expect(textsOf(messages.at(-1) as RequestMessage)).toEqual(["fresh"])
-})
-
-test("strong deliverNudge removes synthetic messages from an earlier fire", (): void => {
-  const messages: Messages = [
-    userMessage("turn"),
-    syntheticMessage("msg_session_todo_nudge_ses_hook_5", "stale"),
-  ] as unknown as Messages
-  deliverNudge(messages, "fresh", "strong", { sessionID: "ses_hook", requestIndex: 5 })
-  expect(syntheticCount(messages)).toBe(0)
-  expect(taggedCount(messages)).toBe(1)
-  expect(textsOf(messages[0] as RequestMessage)).toEqual(["turn", "fresh"])
-})
-
-test("a skipped soft delivery leaves zero reminders in either representation", (): void => {
-  const messages: Messages = [
-    userMessage("start"),
-    assistantMessage("one"),
-    assistantMessage("two"),
-    assistantMessage("three"),
+    ownNudge("msg_session_todo_nudge_ses_hook_5_1"),
     assistantToolCallMessage(),
   ] as unknown as Messages
-  expect(modelRequestIndex(messages)).toBe(5)
-  deliverNudge(messages, "reminder", "soft", { sessionID: "ses_hook", requestIndex: 5 })
-  expect(messages).toHaveLength(5)
-  expect(syntheticCount(messages)).toBe(0)
-  expect(taggedCount(messages)).toBe(0)
+  expect(deliverNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5_2")).toBe(false)
+  expect(messages).toHaveLength(2)
+  expect(reminderIds(messages)).toHaveLength(0)
 })
 
-test("a same-request soft re-fire is byte-identical after strip-then-append", (): void => {
-  const messages: Messages = historyWithAssistants(4)
-  deliverNudge(messages, "reminder", "soft", { sessionID: "ses_hook", requestIndex: 5 })
-  const first: string = JSON.stringify(messages)
-  deliverNudge(messages, "reminder", "soft", { sessionID: "ses_hook", requestIndex: 5 })
-  expect(JSON.stringify(messages)).toBe(first)
-  expect(syntheticCount(messages)).toBe(1)
-  expect(taggedCount(messages)).toBe(0)
+test("deliverNudge still appends after an assistant message without a tool call", (): void => {
+  const messages: Messages = [userMessage("start"), assistantMessage("done")] as unknown as Messages
+  expect(deliverNudge(messages, "reminder", "msg_session_todo_nudge_ses_hook_5_1")).toBe(true)
+  expect(messages).toHaveLength(3)
+  expect(messages.at(-1)?.id).toBe("msg_session_todo_nudge_ses_hook_5_1")
 })

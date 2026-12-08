@@ -20,8 +20,14 @@ import {
   TodoWriteAliasDescription,
   TodoWriteInstructions,
 } from "./src/instructions.ts"
-import { Snapshot, TodoError, Todos } from "./src/model.ts"
-import { deliverNudge, modelRequestIndex, nudgeDue, todoNudgeText } from "./src/nudge.ts"
+import { NudgeState, Snapshot, TodoError, Todos } from "./src/model.ts"
+import {
+  advanceNudgeRequest,
+  deliverNudge,
+  nudgeDue,
+  nudgeMessageId,
+  todoNudgeText,
+} from "./src/nudge.ts"
 import {
   makeTodoStoreWithLimit,
   SessionDirectory,
@@ -166,41 +172,57 @@ export const registerWithConfig = (
         name: session.id,
       }).pipe(Effect.mapError((error): TodoError => new TodoError({ message: error.message })))
 
+    const skipNudge = (sessionID: Session.ID, error: TodoError): Effect.Effect<undefined> =>
+      Effect.logWarning(`Todo reminder skipped for ${sessionID}: ${error.message}`).pipe(
+        Effect.as(undefined),
+      )
+
     /**
      * Injects the reminder when the current request is due.
      *
      * The installed host exposes separate hooks for compaction, title, and
      * generate; this hook's event is the primary `SessionContext` and carries no
      * `kind` discriminator. The `todowrite` gate is what keeps a reminder out of
-     * any auxiliary request. A path or read failure is logged and skipped; the
-     * model request must never fail because of a nudge.
+     * any auxiliary request. Cadence is persisted in the session's `nudge.json`,
+     * never derived from the message array: the compress plugin filters retired
+     * messages out of that array, and counting them would re-time reminders. A
+     * path or read failure is logged and skipped; the model request must never
+     * fail because of a nudge.
      */
     const deliverTodoNudge = Effect.fnUntraced(function*(
       event: SessionContext,
       session: Session.Info,
     ): Effect.fn.Return<void> {
-      if (!nudge.enabled || !nudgeDue(nudge, event.messages)) return
+      if (!nudge.enabled || nudge.interval <= 0) return
       const target: SessionDirectory | undefined = yield* directoryFor(session).pipe(
-        Effect.catch(
-          (error): Effect.Effect<undefined> =>
-            Effect.logWarning(`Todo reminder skipped for ${event.sessionID}: ${error.message}`)
-              .pipe(Effect.as(undefined)),
-        ),
+        Effect.catch((error): Effect.Effect<undefined> => skipNudge(event.sessionID, error)),
       )
       if (target === undefined) return
+      const state: NudgeState | undefined = yield* store.updateNudge(
+        target,
+        (current) => advanceNudgeRequest(current, event.messages),
+      ).pipe(Effect.catch((error): Effect.Effect<undefined> => skipNudge(event.sessionID, error)))
+      if (state === undefined) return
+      if (!nudgeDue(state, nudge.interval)) return
+      // A due request that was already served is retried without recording a
+      // new emission: reuse the recorded emission id so a host that re-created
+      // the request array still receives the reminder exactly once per request.
+      const emission: number = state.fireAt === state.request ? state.emitted : state.emitted + 1
       const snapshot: Snapshot | undefined = yield* store.read(target).pipe(
-        Effect.catch(
-          (error): Effect.Effect<undefined> =>
-            Effect.logWarning(`Todo reminder skipped for ${event.sessionID}: ${error.message}`)
-              .pipe(Effect.as(undefined)),
-        ),
+        Effect.catch((error): Effect.Effect<undefined> => skipNudge(event.sessionID, error)),
       )
       if (snapshot === undefined) return
-      const requestIndex: number = modelRequestIndex(event.messages)
-      deliverNudge(event.messages, todoNudgeText(snapshot.todos), nudge.force, {
-        sessionID: event.sessionID,
-        requestIndex,
-      })
+      const id: string = nudgeMessageId(event.sessionID, state.request, emission)
+      if (!deliverNudge(event.messages, todoNudgeText(snapshot.todos), id)) return
+      if (state.fireAt === state.request) return
+      yield* store.updateNudge(target, (current) => {
+        if (current.request !== state.request) return current
+        return { ...current, fireAt: state.request, emitted: emission }
+      }).pipe(
+        Effect.catch((error): Effect.Effect<void> =>
+          Effect.logWarning(`Todo reminder not recorded for ${event.sessionID}: ${error.message}`)
+        ),
+      )
     })
 
     const read = Effect.fnUntraced(function*(
@@ -298,8 +320,21 @@ export const registerWithConfig = (
           Effect.flatMap(requireRoot),
         )
         yield* gateTodos(session, context.agent)
-        return yield* directoryFor(session).pipe(
-          Effect.flatMap(store.read),
+        const target: SessionDirectory = yield* directoryFor(session).pipe(
+          Effect.mapError(toolError),
+        )
+        if (nudge.enabled) {
+          // A todo read resets the reminder phase. Record the request number
+          // from the persisted cadence; a marker failure must not fail the read.
+          yield* store.updateNudge(target, (state) => ({ ...state, readAt: state.request })).pipe(
+            Effect.catch((error): Effect.Effect<void> =>
+              Effect.logWarning(
+                `Todo read marker not saved for ${session.id}: ${error.message}`,
+              )
+            ),
+          )
+        }
+        return yield* store.read(target).pipe(
           Effect.map(
             (snapshot): Tool.Result<typeof Snapshot> => ({
               output: snapshot,
